@@ -1,0 +1,11 @@
+# Local build trees and generated artifacts
+/build/
+/build2/
+
+# Qt Creator/qmake local state
+*.pro.user
+.qmake.stash
+
+# Editor and OS metadata
+.DS_Store
+*.swp
