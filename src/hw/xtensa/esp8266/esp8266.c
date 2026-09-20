@@ -27,7 +27,7 @@
 #include "hw/xtensa/esp8266/esp8266_gpio.h"
 #include "hw/xtensa/esp8266/esp8266_frc1.h"
 #include "hw/xtensa/esp_common/esp32_slc.h"
-#include "hw/xtensa/esp_common/esp32_simulide_bridge.h"
+//#include "hw/xtensa/esp_common/esp32_simulide_bridge.h"
 #include "hw/misc/unimp.h"
 #include "core-lx106/core-isa.h"
 #include "sysemu/sysemu.h"

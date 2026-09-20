@@ -180,7 +180,6 @@ SOURCES += \
     $$PWD/../../src/hw/misc/pvpanic.c \
     $$PWD/../../src/hw/xtensa/esp_common/ssi_psram.c \
     $$PWD/../../src/hw/misc/unimp.c \
-    $$PWD/../../src/hw/xtensa/esp_common/esp32-simulide-bridge.c \
     $$PWD/../../src/hw/net/can/can_kvaser_pci.c \
     $$PWD/../../src/hw/net/can/can_mioe3680_pci.c \
     $$PWD/../../src/hw/net/can/can_pcm3680_pci.c \
