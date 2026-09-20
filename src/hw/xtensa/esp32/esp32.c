@@ -197,6 +197,7 @@ static void esp32_soc_reset(DeviceState *dev)
         s->timg[0].flash_boot_mode = flash_boot_mode;
 
         for( int i=0; i<ESP32_SPI_COUNT; ++i) device_cold_reset(DEVICE(&s->spi[i]));
+        device_cold_reset(DEVICE(&s->rmt));
         for( int i=0; i<ESP32_I2C_COUNT; i++) device_cold_reset(DEVICE(&s->i2c[i]));
 
         device_cold_reset(DEVICE(&s->efuse));
@@ -490,6 +491,11 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi[i]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_SPI0_INTR_SOURCE + i));
         s->spi[i].number = i;
     }
+    qdev_realize(DEVICE(&s->rmt), &s->periph_bus, &error_fatal);
+    esp32_soc_add_periph_device(sys_mem, &s->rmt, DR_REG_RMT_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->rmt), 0,
+                       qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
+
     const hwaddr i2c_base[] = { DR_REG_I2C_EXT_BASE, DR_REG_I2C1_EXT_BASE };
     for( int i=0; i<ESP32_I2C_COUNT; i++) {
         qdev_realize(DEVICE(&s->i2c[i]), &s->periph_bus, &error_fatal);
@@ -542,7 +548,6 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_unimp_device( sys_mem, "esp32.apbctrl", DR_REG_APB_CTRL_BASE, 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.i2s0"   , DR_REG_I2S_BASE     , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.i2s1"   , DR_REG_I2S1_BASE    , 0x1000 );
-    esp32_soc_add_unimp_device( sys_mem, "esp32.rmt"    , DR_REG_RMT_BASE     , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.pcnt"   , DR_REG_PCNT_BASE    , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.fe2"          , DR_REG_FE2_BASE , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.chipv7_phy"   , DR_REG_PHY_BASE , 0x1000 );
@@ -662,6 +667,7 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "sdmmc"    , &s->sdmmc    , TYPE_DWC_SDMMC );
     object_initialize_child( obj, "iomux"    , &s->iomux    , TYPE_ESP32_IOMUX );
     object_initialize_child( obj, "rgb"      , &s->rgb      , TYPE_ESP_RGB );
+    object_initialize_child( obj, "rmt"      , &s->rmt      , TYPE_ESP32_RMT );
 
     qdev_init_gpio_in_named( DEVICE(s), esp32_dig_reset     , ESP32_RTC_DIG_RESET_GPIO, 1 );
     qdev_init_gpio_in_named( DEVICE(s), esp32_cpu_reset     , ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT );

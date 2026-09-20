@@ -17,6 +17,7 @@
 #include "hw/xtensa/esp32/esp32_timg.h"
 #include "hw/xtensa/esp32/esp32_crosscore_int.h"
 #include "hw/xtensa/esp32/esp32_spi.h"
+#include "hw/xtensa/esp32/esp32_rmt.h"
 #include "hw/xtensa/esp32/esp32_i2c.h"
 #include "hw/xtensa/esp32/esp32_efuse.h"
 #include "hw/xtensa/esp32/esp32_intc.h"
@@ -47,6 +48,7 @@ typedef struct Esp32SocState {
     Esp32FrcTimerState frc_timer[ESP32_FRC_COUNT];
     Esp32TimgState timg[ESP32_TIMG_COUNT];
     Esp32SpiState spi[ESP32_SPI_COUNT];
+    Esp32RmtState rmt;
     Esp32I2CState i2c[ESP32_I2C_COUNT];
     Esp32ShaState sha;
     Esp32AesState aes;
@@ -79,4 +81,3 @@ typedef struct Esp32SocState {
 
 uint32_t esp32_soc_get_apb_freq(void);
 uint32_t esp32_soc_get_cpu_freq(void);
-
