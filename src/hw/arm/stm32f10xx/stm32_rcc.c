@@ -524,7 +524,7 @@ static void stm32_RCC_APB2ENR_write(Stm32Rcc *s, uint32_t new_value )
  * Enables/Disables the peripheral clocks based on each bit. */
 static void stm32_RCC_AHBENR_write( Stm32Rcc *s, uint32_t new_value, bool init )
 {
-    stm32_rcc_periph_enable( s, new_value, STM32_CRC , RCC_AHBENR_CRCEN_BIT );
+    stm32_rcc_periph_enable( s, new_value, STM32_CRC0 , RCC_AHBENR_CRCEN_BIT );
     stm32_rcc_periph_enable( s, new_value, STM32_DMA1, RCC_AHBENR_DMA1EN_BIT);
 
     s->RCC_AHBENR = new_value & 0x0000fffd;
@@ -558,7 +558,7 @@ static uint32_t stm32_RCC_BDCR_read(Stm32Rcc *s)
     int RTCEN_bit = clktree_is_enabled(s->PERIPHCLK[STM32_RTC]) ? 1 : 0;
     return lseon_bit << RCC_BDCR_LSERDY_BIT |
            lseon_bit << RCC_BDCR_LSEON_BIT  |
-           s->RTC_SEL << RCC_BDCR_RTCSEL_START | 
+           s->RTC_SEL << RCC_BDCR_RTCSEL_START |
            RTCEN_bit  << RCC_BDCR_RTCEN_BIT;
 }
 
@@ -568,11 +568,11 @@ static void stm32_RCC_BDCR_write(Stm32Rcc *s, uint32_t new_value, bool init)
 
     /* select input CLOCK for RTC  */
     /* RTCSEL =(0,1,2,3) => intput CLK=(0,LSE,LSI,HSE/128)
-       see datasheet page 151*/ 
+       see datasheet page 151*/
     s->RTC_SEL=((new_value & RCC_BDCR_RTCSEL_MASK) >> RCC_BDCR_RTCSEL_START);
     clktree_set_selected_input(s->PERIPHCLK[STM32_RTC],s->RTC_SEL-1);
 
-    /* enable RTC CLOCK if RTCEN = 1 and RTCSEL !=0 */ 
+    /* enable RTC CLOCK if RTCEN = 1 and RTCSEL !=0 */
     if(s->RTC_SEL){
         clktree_set_enabled(s->PERIPHCLK[STM32_RTC], (new_value >> RCC_BDCR_RTCEN_BIT)&0x01);
     }
@@ -590,7 +590,7 @@ static uint32_t stm32_RCC_CSR_read(Stm32Rcc *s)
 }
 
 /* Works the same way as stm32_RCC_CR_write */
-static void stm32_RCC_CSR_write(Stm32Rcc *s, uint32_t new_value, bool init)
+void stm32_RCC_CSR_write(Stm32Rcc *s, uint32_t new_value, bool init)
 {
     clktree_set_enabled(s->LSICLK, new_value & BIT(RCC_CSR_LSION_BIT));
 }
@@ -855,7 +855,7 @@ static void stm32_rcc_init_clk(Stm32Rcc *s) /* Set up the clock tree */
 
     s->PERIPHCLK[STM32_RTC]   = clktree_create_clk("RTC"  , 1, 1, false, CLKTREE_NO_MAX_FREQ,-1, s->LSECLK,s->LSICLK,s->HSE_DIV128, NULL);
     s->PERIPHCLK[STM32_DAC]   = clktree_create_clk("DAC"  , 1, 1, false, CLKTREE_NO_MAX_FREQ, 0, s->PCLK1, NULL);
-    s->PERIPHCLK[STM32_CRC]   = clktree_create_clk("CRC"  , 1, 1, false, CLKTREE_NO_MAX_FREQ, 0, s->HCLK, NULL);
+    s->PERIPHCLK[STM32_CRC0]  = clktree_create_clk("CRC"  , 1, 1, false, CLKTREE_NO_MAX_FREQ, 0, s->HCLK, NULL);
     s->PERIPHCLK[STM32_DMA1]  = clktree_create_clk("DMA1" , 1, 1, false, CLKTREE_NO_MAX_FREQ, 0, s->HCLK, NULL);
 }
 

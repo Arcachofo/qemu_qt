@@ -19,7 +19,8 @@
  * with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "hw/arm/stm32f10xx/stm32f10xx.h"
+#include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include "hw/arm/stm32_common/stm32_clktree.h"
 #include "hw/hw.h"
 #include "hw/irq.h"
@@ -95,7 +96,7 @@ static void clktree_set_input_freq(Clk clk, uint32_t input_freq)
 
     if(!strcmp(clk->name, "TIM1"))
     {
-        
+
         clktree_recalc_output_freq(clk);
     }
     else

@@ -118,14 +118,14 @@ enum {
     STM32_RTC,
     STM32_COMP,
     STM_LCD,
-    STM32_CRC,
+    STM32_CRC0,
     STM32_DMA1,
     STM32_DMA2,
     STM32_DCMI_PERIPH,
     STM32_CRYP_PERIPH,
     STM32_HASH_PERIPH,
     STM32_RNG_PERIPH,
-    
+
     STM32_FLASH,
     STM32_FLASH_REGS,
     STM32_PERIPH_COUNT,
@@ -210,8 +210,6 @@ enum {
 
 #define STM32_ETH_WKUP_IRQ      62
 
-
-
 /* RCC */
 typedef struct Stm32Rcc Stm32Rcc;
 
@@ -228,11 +226,49 @@ bool stm32_rcc_check_periph_clk(Stm32Rcc *s, stm32_periph_t periph);
 void stm32_rcc_set_periph_clk_irq( Stm32Rcc *s, stm32_periph_t periph, qemu_irq periph_irq);
 
 /* Gets the frequency of the specified peripheral clock. */
-uint32_t stm32_rcc_get_periph_freq( Stm32Rcc *s, stm32_periph_t periph);
+uint32_t stm32_rcc_get_periph_freq( Stm32Rcc *s, stm32_periph_t periph );
 
 //uint32_t stm32_rcc_get_rtc_freq( Stm32Rcc *s );
 
-//void stm32_RCC_CSR_write( Stm32Rcc *s, uint32_t new_value, bool init);
+void stm32_RCC_CSR_write( Stm32Rcc *s, uint32_t new_value, bool init);
+
+/* CRC */
+typedef struct Stm32crc Stm32crc;
+
+#define TYPE_STM32_CRC "stm32-crc"
+#define STM32_CRC(obj) OBJECT_CHECK(Stm32crc, (obj), TYPE_STM32_CRC)
+
+
+/* AFIO */
+#define TYPE_STM32_AFIO "stm32-afio"
+#define STM32_AFIO(obj) OBJECT_CHECK(Stm32Afio, (obj), TYPE_STM32_AFIO)
+
+typedef struct Stm32Afio Stm32Afio;
+
+void stm32_afio_set_rcc(Stm32Afio *afio, Stm32Rcc* rcc);
+
+/* Gets the pin mapping for the specified peripheral.  Will return one
+ * of the mapping values defined above. */
+///uint32_t stm32_afio_get_periph_map(Stm32Afio *s, int32_t periph_num);
+
+
+/* EXTI */
+typedef struct Stm32Exti Stm32Exti;
+
+#define TYPE_STM32_EXTI "stm32-exti"
+#define STM32_EXTI(obj) OBJECT_CHECK(Stm32Exti, (obj), TYPE_STM32_EXTI)
+
+
+/* GPIO */
+typedef struct Stm32Gpio Stm32Gpio;
+
+#define TYPE_STM32_GPIO "stm32-gpio"
+#define STM32_GPIO(obj) OBJECT_CHECK(Stm32Gpio, (obj), TYPE_STM32_GPIO)
+
+#define STM32_GPIO_COUNT (STM32_GPIOG - STM32_GPIOA + 1)
+#define STM32_GPIO_PIN_COUNT 16
+
+void stm32_gpio_set_rcc(Stm32Gpio *gpio, Stm32Rcc* rcc);
 
 
 /* FLASH */
@@ -255,6 +291,22 @@ typedef struct Stm32FlashRegs Stm32FlashRegs;
 #define TYPE_STM32F1XX_SOC "stm32f1xx-soc"
 OBJECT_DECLARE_SIMPLE_TYPE( Stm32F1xxState, STM32F1XX_SOC )
 
+/* DMA1 */
+typedef struct stm32_dma stm32_dma;
+
+#define TYPE_STM32_DMA "stm32_dma"
+#define STM32_DMA(obj) OBJECT_CHECK(stm32_dma, (obj), TYPE_STM32_DMA)
+extern qemu_irq *stm32_DMA1_irq;
+
+/* UART */
+#define STM32_UART_COUNT 5
+typedef struct Stm32Uart Stm32Uart;
+#define TYPE_STM32_UART "stm32-uart"
+#define STM32_UART(obj) OBJECT_CHECK(Stm32Uart, (obj), TYPE_STM32_UART)
+
+void stm32_uart_set_rcc( Stm32Uart *uart, Stm32Rcc* rcc );
+void stm32_uart_set_number(Stm32Uart *uart, int uart_num);
+
 /* Timer */
 typedef struct Stm32Timer Stm32Timer;
 
@@ -265,5 +317,66 @@ void stm32_timer_set_rcc( Stm32Timer *tim, Stm32Rcc* rcc );
 void stm32_timer_set_number( Stm32Timer *tim, int tim_num );
 
 //Stm32Timer* stm32_get_timer( int number );
+
+/*RTC*/
+typedef struct Stm32Rtc Stm32Rtc;
+#define TYPE_STM32_RTC "stm32-rtc"
+#define STM32_RTC(obj) OBJECT_CHECK(Stm32Rtc, (obj), TYPE_STM32_RTC)
+
+void stm32_rtc_set_rcc(Stm32Rtc *rtc, Stm32Rcc* rcc);
+
+/* ADC */
+#define STM32_ADC_COUNT 2
+
+typedef struct Stm32Adc Stm32Adc;
+
+#define TYPE_STM32_ADC "stm32-adc"
+#define STM32_ADC(obj) OBJECT_CHECK(Stm32Adc, (obj), TYPE_STM32_ADC)
+
+#define STM32_ADC1_NO_REMAP 0
+#define STM32_ADC1_REMAP 1
+
+#define STM32_ADC2_NO_REMAP 0
+#define STM32_ADC2_REMAP 1
+
+#define STM32_ADC3_NO_REMAP 0
+#define STM32_ADC3_REMAP 1
+
+void stm32_adc_connect(Stm32Adc *s, Chardev *chr, uint32_t afio_board_map);
+void stm32_adc_set_rcc(Stm32Adc *adc, Stm32Rcc* rcc);
+void stm32_adc_set_gpio(Stm32Adc *adc, Stm32Gpio** gpio);
+
+/* IWDG */
+typedef struct Stm32Iwdg Stm32Iwdg;
+
+#define TYPE_STM32_IWDG "stm32_iwdg"
+#define STM32_IWDG(obj) OBJECT_CHECK(Stm32Iwdg, (obj), TYPE_STM32_IWDG)
+
+void stm32_iwdg_set_rcc(Stm32Iwdg *iwdg, Stm32Rcc* rcc);
+
+/*DAC*/
+typedef struct Stm32Dac Stm32Dac;
+#define TYPE_STM32_DAC "stm32-dac"
+#define STM32_DAC(obj) OBJECT_CHECK(Stm32Dac, (obj), TYPE_STM32_DAC)
+
+void stm32_dac_set_gpio( Stm32Dac *dac, Stm32Gpio** gpio );
+void stm32_dac_set_rcc( Stm32Dac *dac, Stm32Rcc* rcc );
+
+
+/* I2C */
+typedef struct stm32I2c stm32I2c;
+
+#define TYPE_STM32_I2C "stm32.i2c"
+#define STM32_I2C(obj) OBJECT_CHECK(stm32I2c, (obj), TYPE_STM32_I2C)
+
+void stm32_i2c_set_number( stm32I2c *spi, int i2c_num );
+
+/* SPI */
+typedef struct Stm32Spi Stm32Spi;
+
+#define TYPE_STM32_SPI "stm32.spi"
+#define STM32_SPI(obj) OBJECT_CHECK(Stm32Spi, (obj), TYPE_STM32_SPI)
+
+void stm32_spi_set_number( Stm32Spi *spi, int spi_num );
 
 #endif /* STM32_H */

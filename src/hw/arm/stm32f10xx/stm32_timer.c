@@ -595,7 +595,7 @@ static void stm32_timer_realize(DeviceState *dev, Error **errp)
 {
     Stm32Timer *s = STM32_TIMER(dev);
     qemu_irq *clk_irq;
-    
+
     clk_irq = qemu_allocate_irqs( stm32_timer_clk_irq_handler, (void*)s, 1 );
     stm32_rcc_set_periph_clk_irq( s->stm32_rcc, s->periph, clk_irq[0] );
 
@@ -832,12 +832,12 @@ static const VMStateDescription vmstate_stm32 = {
 static void stm32_timer_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    
+
     //dc->no_user = 1;
     dc->vmsd = &vmstate_stm32;
     dc->realize = stm32_timer_realize;
     device_class_set_props(dc, stm32_timer_properties);
-    
+
 }
 
 static const TypeInfo stm32_timer_info = {

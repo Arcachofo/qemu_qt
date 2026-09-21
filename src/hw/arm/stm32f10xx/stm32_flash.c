@@ -53,7 +53,7 @@ typedef struct Stm32Flash {
     MemoryRegion iomem;
     void *data;
     hwaddr SP_init;
-    hwaddr PC_init;    
+    hwaddr PC_init;
 } Stm32Flash;
 
 static Stm32Flash*flash;
@@ -77,10 +77,10 @@ Stm32Flash *stm32_flash_register(BlockBackend *blks, hwaddr base,
             return NULL;
         }
     }
-    
+
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &err);
     //sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
-  
+
     return flash;
 }
 
@@ -88,7 +88,7 @@ Stm32Flash *stm32_flash_register(BlockBackend *blks, hwaddr base,
 MemoryRegion *get_system_memory(void); /* XXX */
 
 static void stm32_flash_init(Object *obj)
-{    
+{
     SysBusDevice *dev= SYS_BUS_DEVICE(obj);
     //flash = DO_UPCAST(Stm32Flash, busdev, dev);
     flash = STM32_FLASH(dev);
@@ -114,9 +114,9 @@ static void stm32_flash_init(Object *obj)
             return ;
         }
         else{
-          uint32_t * mem = flash->data; 
-          flash->PC_init = mem[1]; 
-          flash->SP_init = mem[0];   
+          uint32_t * mem = flash->data;
+          flash->PC_init = mem[1];
+          flash->SP_init = mem[0];
         }
     }*/
 
@@ -126,7 +126,7 @@ static void stm32_flash_init(Object *obj)
 static void stm32_flash_realize(DeviceState *dev, Error **errp)
 {
     Stm32Flash *s = STM32_FLASH(dev);
-    
+
     memory_region_init_ram_nomigrate(&s->iomem, NULL, "f2xx.flash", s->size, &error_fatal);
 
     vmstate_register_ram(&s->iomem, dev);
@@ -146,9 +146,9 @@ static void stm32_flash_realize(DeviceState *dev, Error **errp)
             return ;
         }
         else{
-          uint32_t * mem = s->data; 
-          s->PC_init = mem[1]; 
-          s->SP_init = mem[0];   
+          uint32_t * mem = s->data;
+          s->PC_init = mem[1];
+          s->SP_init = mem[0];
         }
     }
 }
@@ -159,15 +159,15 @@ stm32_flash_reset(DeviceState *ds)
     Stm32Flash *s = STM32_FLASH(ds);
 
     printf("reset is called!\n\n");
-   
+
     //ARM M3 FLASH reset
     ARMCPU *cpu = ARM_CPU(qemu_get_cpu(0));
-    CPUARMState *env = &cpu->env; 
-   
+    CPUARMState *env = &cpu->env;
+
     env->regs[13] = s->SP_init & 0xFFFFFFFC;
     env->thumb = s->PC_init & 1;
     env->regs[15] = s->PC_init & ~1;
-    
+
 }
 
 static Property stm32_flash_properties[] = {
@@ -227,34 +227,34 @@ type_init(stm32_flash_register_types);
 
 
 ///
-#define FLASH_CR_PG_Pos                     (0U)                               
+#define FLASH_CR_PG_Pos                     (0U)
 #define FLASH_CR_PG_Msk                     (0x1U << FLASH_CR_PG_Pos)          /*!< 0x00000001 */
 #define FLASH_CR_PG                         FLASH_CR_PG_Msk                    /*!< Programming */
-#define FLASH_CR_PER_Pos                    (1U)                               
+#define FLASH_CR_PER_Pos                    (1U)
 #define FLASH_CR_PER_Msk                    (0x1U << FLASH_CR_PER_Pos)         /*!< 0x00000002 */
 #define FLASH_CR_PER                        FLASH_CR_PER_Msk                   /*!< Page Erase */
-#define FLASH_CR_MER_Pos                    (2U)                               
+#define FLASH_CR_MER_Pos                    (2U)
 #define FLASH_CR_MER_Msk                    (0x1U << FLASH_CR_MER_Pos)         /*!< 0x00000004 */
 #define FLASH_CR_MER                        FLASH_CR_MER_Msk                   /*!< Mass Erase */
-#define FLASH_CR_OPTPG_Pos                  (4U)                               
+#define FLASH_CR_OPTPG_Pos                  (4U)
 #define FLASH_CR_OPTPG_Msk                  (0x1U << FLASH_CR_OPTPG_Pos)       /*!< 0x00000010 */
 #define FLASH_CR_OPTPG                      FLASH_CR_OPTPG_Msk                 /*!< Option Byte Programming */
-#define FLASH_CR_OPTER_Pos                  (5U)                               
+#define FLASH_CR_OPTER_Pos                  (5U)
 #define FLASH_CR_OPTER_Msk                  (0x1U << FLASH_CR_OPTER_Pos)       /*!< 0x00000020 */
 #define FLASH_CR_OPTER                      FLASH_CR_OPTER_Msk                 /*!< Option Byte Erase */
-#define FLASH_CR_STRT_Pos                   (6U)                               
+#define FLASH_CR_STRT_Pos                   (6U)
 #define FLASH_CR_STRT_Msk                   (0x1U << FLASH_CR_STRT_Pos)        /*!< 0x00000040 */
 #define FLASH_CR_STRT                       FLASH_CR_STRT_Msk                  /*!< Start */
-#define FLASH_CR_LOCK_Pos                   (7U)                               
+#define FLASH_CR_LOCK_Pos                   (7U)
 #define FLASH_CR_LOCK_Msk                   (0x1U << FLASH_CR_LOCK_Pos)        /*!< 0x00000080 */
 #define FLASH_CR_LOCK                       FLASH_CR_LOCK_Msk                  /*!< Lock */
-#define FLASH_CR_OPTWRE_Pos                 (9U)                               
+#define FLASH_CR_OPTWRE_Pos                 (9U)
 #define FLASH_CR_OPTWRE_Msk                 (0x1U << FLASH_CR_OPTWRE_Pos)      /*!< 0x00000200 */
 #define FLASH_CR_OPTWRE                     FLASH_CR_OPTWRE_Msk                /*!< Option Bytes Write Enable */
-#define FLASH_CR_ERRIE_Pos                  (10U)                              
+#define FLASH_CR_ERRIE_Pos                  (10U)
 #define FLASH_CR_ERRIE_Msk                  (0x1U << FLASH_CR_ERRIE_Pos)       /*!< 0x00000400 */
 #define FLASH_CR_ERRIE                      FLASH_CR_ERRIE_Msk                 /*!< Error Interrupt Enable */
-#define FLASH_CR_EOPIE_Pos                  (12U)                              
+#define FLASH_CR_EOPIE_Pos                  (12U)
 #define FLASH_CR_EOPIE_Msk                  (0x1U << FLASH_CR_EOPIE_Pos)       /*!< 0x00001000 */
 #define FLASH_CR_EOPIE                      FLASH_CR_EOPIE_Msk                 /*!< End of operation interrupt enable */
 
@@ -350,7 +350,7 @@ stm32_flash_regs_write(void *arg, hwaddr addr, uint64_t data, unsigned int size)
         if (s->KEYR == FLASH_OPTKEY1 && data == FLASH_OPTKEY2) {
 #ifdef DEBUG_FLASH
             printf("Flash is unlocked!\n");
-#endif            
+#endif
             s->CR &= ~FLASH_CR_LOCK;
             is_flash_locked = 0;
         }
@@ -369,9 +369,9 @@ stm32_flash_regs_write(void *arg, hwaddr addr, uint64_t data, unsigned int size)
         if (is_flash_locked == 0 && (data & FLASH_CR_LOCK)) {
             if (data & FLASH_CR_PG)
                 hw_error("stm32_flash: Attempted to write flash lock while flash program is on!");
-#ifdef DEBUG_FLASH            
+#ifdef DEBUG_FLASH
             printf("Flash is locked!\n");
-#endif            
+#endif
             //s->CR &= ~FLASH_CR_LOCK;
             is_flash_locked = 1;
             memory_region_set_readonly(&flash->iomem, true);
@@ -382,16 +382,16 @@ stm32_flash_regs_write(void *arg, hwaddr addr, uint64_t data, unsigned int size)
 #ifdef DEBUG_FLASH
             printf("start erase address 0x%08X \n", s->AR);
 #endif
-            if ( (s->AR % 1024) == 0 && (s->AR >= STM32_FLASH_ADDR_START) && (s->AR <= (STM32_FLASH_ADDR_START+flash->size-1024) ) ) { 
+            if ( (s->AR % 1024) == 0 && (s->AR >= STM32_FLASH_ADDR_START) && (s->AR <= (STM32_FLASH_ADDR_START+flash->size-1024) ) ) {
                 memset(flash->data+(s->AR-STM32_FLASH_ADDR_START) , 0xFF, 1024);
-#ifdef DEBUG_FLASH              
+#ifdef DEBUG_FLASH
               printf("erased\n");
-#endif              
+#endif
             } else {
                 printf("ADDRESS: %u 0X%08X MAX=%u\n", s->AR, s->AR, STM32_FLASH_ADDR_START+flash->size - 1024);
                 hw_error("stm32_flash: Attempted to erase flash memory page while address is not alligned!");
             }
-            
+
         } else if (data & FLASH_CR_PG) {
             if (data & FLASH_CR_LOCK || data & FLASH_CR_PER)
                 hw_error("stm32_flash: Attempted to write flash program while flash lock/flash erase is on!");
@@ -438,7 +438,7 @@ static const MemoryRegionOps stm32_flash_regs_ops = {
 
 static void
 stm32_flash_regs_init(Object *obj)
-{    
+{
     SysBusDevice *dev= SYS_BUS_DEVICE(obj);
     Stm32FlashRegs *s = STM32_FLASH_REGS(dev);
 

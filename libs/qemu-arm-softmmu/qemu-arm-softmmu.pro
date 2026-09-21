@@ -84,6 +84,18 @@ SOURCES += \
     $$PWD/../../src/hw/arm/boot.c \
     $$PWD/../../src/hw/arm/smmuv3.c \
     $$PWD/../../src/hw/arm/stm32f10xx/stm32f10xx.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_gpio.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_afio.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_exti.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_uart.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_dma.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_adc.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_dac.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_rtc.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_iwdg.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_crc.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_i2c.c \
+    $$PWD/../../src/hw/arm/stm32f10xx/stm32_spi.c \
     $$PWD/../../src/hw/arm/stm32f10xx/stm32_timer.c \
     $$PWD/../../src/hw/arm/stm32_common/stm32_clktree.c \
     $$PWD/../../src/hw/arm/stm32f10xx/stm32_flash.c \
