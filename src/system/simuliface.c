@@ -155,6 +155,7 @@ void updtCpuFreqHz( uint32_t clock_Hz )
     if( m_arena->ps_per_inst == ps_instr ) return;
     /// && icount_get_ps_per_inst() == ps_instr ) return;
     m_arena->ps_per_inst = ps_instr;
+
     icount_set_ps_per_inst( ps_instr );
 
     period_ns = 50000; //ps_instr;

@@ -99,18 +99,16 @@ void setInterrupt(void)
     DeviceState* intmatrix_dev = DEVICE( &esp32SOC->intmatrix );
     qemu_irq irq = qdev_get_gpio_in( intmatrix_dev, irqNumber);
 
-    printf("Qemu: setInterrupt %u %llu", (unsigned)irqNumber,
-           (unsigned long long)irqLevel ); fflush( stdout );
+    //printf("Qemu: setInterrupt %u %llu\n", (unsigned)irqNumber, (unsigned long long)irqLevel ); fflush( stdout );
     if( irq ) {
-        if( irqNumber >= ETS_UART0_INTR_SOURCE &&
-            irqNumber < ETS_UART0_INTR_SOURCE + ESP32_UART_COUNT ) {
-            uart_set_interrupt( &esp32SOC->uart[irqNumber - ETS_UART0_INTR_SOURCE], irqLevel );
-        } else {
-            qemu_set_irq( irq, irqLevel );
+        switch( irqNumber ) {
+        case ETS_UART0_INTR_SOURCE:
+        case ETS_UART0_INTR_SOURCE+1:
+        case ETS_UART0_INTR_SOURCE+2: uart_set_interrupt( &esp32SOC->uart[irqNumber-ETS_UART0_INTR_SOURCE], irqLevel ); break;
+        default: qemu_set_irq( irq, irqLevel );
         }
-    } else {
-        printf(" Not found\n");
     }
+    else printf("Qemu: Interrupt Not found %i\n", irqNumber);
 }
 
 static void remove_cpu_watchpoints(XtensaCPU* xcs)

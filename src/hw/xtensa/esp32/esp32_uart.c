@@ -29,18 +29,12 @@
 #include "system/simuliface.h"
 #include "esp32.h"
 
-
-//static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque);
-/// void uart_receive(void *opaque, const uint8_t *buf, int size);
-/// int uart_can_receive(void *opaque);
-
-
 void esp32_uart_update_irq(ESP32UARTState *s)
 {
     bool irq = false;
 
     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
-    uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) >= s->rx_full_threshold);
+    uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) > s->rx_full_threshold);
     uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) != 0);
     uint32_t rxfifo_tout_raw = (s->rxfifo_tout) ? 1 : 0;
 
@@ -59,23 +53,20 @@ void esp32_uart_update_irq(ESP32UARTState *s)
 }
 
 
-/// void esp32_uart_set_rx_timeout(ESP32UARTState *s)
-/// {
-///     if (s->rx_tout_ena) {
-///         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-///         int64_t rx_timeout_ns = now + s->rx_tout_thres * NANOSECONDS_PER_SECOND / s->baud_rate;
-///         /* If throttling is done, make sure timeout doesn't happen before more data
-///          * is allowed to come. Offset it by 1ms.
-///          */
-///         if (rx_timeout_ns <= s->throttle_timer.expire_time) {
-///             rx_timeout_ns = s->throttle_timer.expire_time + 10000000;
-///         }
-///         timer_mod_ns(&s->rx_timeout_timer, rx_timeout_ns);
-///     } else {
-///         timer_del(&s->rx_timeout_timer);
-///         s->rxfifo_tout = false;
-///     }
-/// }
+static void esp32_uart_set_rx_timeout(ESP32UARTState *s)
+{
+    if (s->rx_tout_ena && fifo8_num_used(&s->rx_fifo) && s->baud_rate) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t timeout_ns = (int64_t)s->rx_tout_thres *
+                             NANOSECONDS_PER_SECOND / s->baud_rate;
+        timer_mod_ns(&s->rx_timeout_timer, now + timeout_ns);
+    } else {
+        timer_del(&s->rx_timeout_timer);
+        if (!s->rx_tout_ena) {
+            s->rxfifo_tout = false;
+        }
+    }
+}
 
 
 //static uint8_t fifo8_peek(Fifo8 *fifo)
@@ -106,6 +97,9 @@ static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
             error_report("esp_uart: read UART FIFO while it is empty");
         } else {
             r = fifo8_pop(&s->rx_fifo);
+            if (!fifo8_num_used(&s->rx_fifo)) {
+                timer_del(&s->rx_timeout_timer);
+            }
             esp32_uart_update_irq(s);
             qemu_chr_fe_accept_input(&s->chr);
         }
@@ -173,6 +167,7 @@ static void updateBaud( ESP32UARTState *s )
     s->frame_time_ns = bitTime*10;  /// TODO: this depends on frame size
     if( s->baud_rate != baud_rate ){
         s->baud_rate = baud_rate;
+        esp32_uart_set_rx_timeout(s);
         //printf("Qemu: baudrate %i %i %i %lu\n", baud_rate, s->clkdiv, freq, s->frame_time_ns ); fflush( stdout );
         writeReg( (s->iomem.addr & 0x000FFFFF)+A_UART_CLKDIV, bitTime );
     }
@@ -182,7 +177,7 @@ static void updateBaud( ESP32UARTState *s )
 static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size )
 {
     ESP32UARTState *s = ESP32_UART(opaque);
-
+    //printf("Qemu: uart_write %lu\n", addr ); fflush( stdout );
     switch (addr) {
     case A_UART_FIFO:
         if (fifo8_num_free(&s->tx_fifo) == 0) {
@@ -197,9 +192,11 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
 
     case A_UART_INT_CLR:
         s->reg[R_UART_INT_ST] &= ~((uint32_t) value);
+        s->reg[R_UART_INT_RAW] &= ~((uint32_t) value);
         s->reg[addr / 4] = value;
         if (value & R_UART_INT_CLR_RXFIFO_TOUT_MASK) {
             s->rxfifo_tout = false;
+            esp32_uart_set_rx_timeout(s);
         }
         break;
 
@@ -232,8 +229,19 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
     case A_UART_INT_ST:
     case A_UART_STATUS: /* no-op */ break;
     case A_UART_CONF0:
-        s->reg[addr / 4] = value;
-        uint8_t use_apb = (value & 1<<27)? 1 : 0;
+        s->reg[addr / 4] = value &
+            ~(R_UART_CONF0_RXFIFO_RST_MASK | R_UART_CONF0_TXFIFO_RST_MASK);
+        if (FIELD_EX32(value, UART_CONF0, RXFIFO_RST)) {
+            fifo8_reset(&s->rx_fifo);
+            timer_del(&s->rx_timeout_timer);
+            s->rxfifo_tout = false;
+            s->reg[R_UART_INT_RAW] &= ~R_UART_INT_RAW_RXFIFO_OVF_MASK;
+        }
+        if (FIELD_EX32(value, UART_CONF0, TXFIFO_RST)) {
+            fifo8_reset(&s->tx_fifo);
+            timer_del(&s->tx_timer);
+        }
+        uint8_t use_apb = FIELD_EX32(value, UART_CONF0, TICK_REF_ALWAYS_ON);
         if( s->use_apb != use_apb ){
             s->use_apb = use_apb;
             updateBaud( s );
@@ -250,7 +258,7 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
          */
         s->rx_tout_thres = 8 * FIELD_EX32(s->reg[R_UART_CONF1], UART_CONF1, TOUT_THRD);
         s->rx_tout_ena = FIELD_EX32(s->reg[R_UART_CONF1], UART_CONF1, TOUT_EN) != 0;
-        /// esp32_uart_set_rx_timeout(s);
+        esp32_uart_set_rx_timeout(s);
         esp32_uart_update_irq(s);
         break;
 
@@ -265,55 +273,24 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
     esp32_uart_update_irq(s);
 }
 
-/// void uart_receive(void *opaque, const uint8_t *buf, int size)
-/// {
-///     ESP32UARTState *s = ESP32_UART(opaque);
-///
-///     if (size == 0) {
-///         return;
-///     }
-///
-///     /* If we can receive anything: cancel any pending RX timeout timer,
-///      * and clear the receive timeout flag.
-///      */
-///     if (fifo8_num_free(&s->rx_fifo) > 0) {
-///         timer_del(&s->rx_timeout_timer);
-///         s->rxfifo_tout = false;
-///     }
-///
-///     /* Move the data into the FIFO */
-///     for (int i = 0; i < size && fifo8_num_free(&s->rx_fifo) > 0; i++) {
-///         fifo8_push(&s->rx_fifo, buf[i]);
-///     }
-///
-///     /* Receive throttling: some applications (in particular the ESP32 ROM bootloader)
-///      * may work incorrectly if the data comes in much faster than what UART baud rate
-///      * would allow. This code adds a delay every UART_FIFO_LENGTH bytes, to make the
-///      * average data rate match the configured baud rate.
-///      * This doesn't need to be very precise, so only add the delay if the FIFO is full
-///      * (which most likely means that more data will come).
-///      */
-///     if (fifo8_is_full(&s->rx_fifo)) {
-///         s->throttle_rx = true;
-///         const int bits_per_symbol = 10;
-///         int64_t throttle_time_ns = (int64_t) UART_FIFO_LENGTH * bits_per_symbol * NANOSECONDS_PER_SECOND / s->baud_rate;
-///         timer_mod_ns(&s->throttle_timer,
-///                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-///                          throttle_time_ns);
-///     }
-///     printf("uart_receive");
-///     esp32_uart_set_rx_timeout(s);
-///     esp32_uart_update_irq(s);
-/// }
+/* Marker used by the SimulIDE shared interrupt slot to distinguish an RX byte
+ * from a normal interrupt-level update. The byte itself occupies bits 8-15.
+ */
+#define UART_SIM_RX_EVENT (1ULL << 5)
 
-/// int uart_can_receive(void *opaque)
-/// {
-///     ESP32UARTState *s = ESP32_UART(opaque);
-///     if (s->throttle_rx) {
-///         return 0;
-///     }
-///     return fifo8_num_free(&s->rx_fifo);
-/// }
+static void esp32_uart_receive_byte(ESP32UARTState *s, uint8_t data)
+{
+    s->rxfifo_tout = false;
+    if (fifo8_num_free(&s->rx_fifo)) {
+        fifo8_push(&s->rx_fifo, data);
+    } else {
+        s->reg[R_UART_INT_RAW] = FIELD_DP32(s->reg[R_UART_INT_RAW],
+                                            UART_INT_RAW, RXFIFO_OVF, 1);
+    }
+
+    esp32_uart_set_rx_timeout(s);
+    esp32_uart_update_irq(s);
+}
 
 static void uart_event(void *opaque, QEMUChrEvent event)
 {
@@ -322,7 +299,11 @@ static void uart_event(void *opaque, QEMUChrEvent event)
 
 void uart_set_interrupt( ESP32UARTState *s, uint64_t irqLevel )
 {
+    if (!(irqLevel & UART_SIM_RX_EVENT)) {
+        return;
+    }
 
+    esp32_uart_receive_byte(s, (irqLevel >> 8) & 0xff);
 }
 
 static void uart_tx_timer_cb(void* opaque)
@@ -342,12 +323,15 @@ static void uart_throttle_timer_cb(void* opaque)
     qemu_chr_fe_accept_input(&s->chr);
 }
 
-/// static void uart_rx_timeout_timer_cb(void* opaque)
-/// {
-///     ESP32UARTState *s = ESP32_UART(opaque);
-///     s->rxfifo_tout = true;
-///     esp32_uart_update_irq(s);
-/// }
+static void uart_rx_timeout_timer_cb(void *opaque)
+{
+    ESP32UARTState *s = ESP32_UART(opaque);
+
+    if (s->rx_tout_ena && fifo8_num_used(&s->rx_fifo)) {
+        s->rxfifo_tout = true;
+        esp32_uart_update_irq(s);
+    }
+}
 
 static void esp32_uart_reset(DeviceState *dev)
 {
@@ -376,6 +360,7 @@ static void esp32_uart_reset(DeviceState *dev)
     }
     timer_del(&s->tx_timer);
     timer_del(&s->throttle_timer);
+    timer_del(&s->rx_timeout_timer);
     s->throttle_rx = false;
     s->rxfifo_tout = false;
     s->rx_tout_ena = false;
@@ -414,7 +399,8 @@ static void esp32_uart_init(Object *obj)
     fifo8_create(&s->tx_fifo, UART_FIFO_LENGTH);
     fifo8_create(&s->rx_fifo, UART_FIFO_LENGTH);
     timer_init_ns( &s->throttle_timer, QEMU_CLOCK_VIRTUAL, uart_throttle_timer_cb, s);
-    /// timer_init_ns( &s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL, uart_rx_timeout_timer_cb, s);
+    timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL,
+                  uart_rx_timeout_timer_cb, s);
     timer_init_ns( &s->tx_timer, QEMU_CLOCK_VIRTUAL, uart_tx_timer_cb, s);
 }
 
