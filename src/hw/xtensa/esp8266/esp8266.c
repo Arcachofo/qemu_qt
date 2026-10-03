@@ -23,7 +23,7 @@
 #include "hw/xtensa/xtensa_memory.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
-#include "hw/char/esp32_uart.h"
+#include "hw/xtensa/esp32/esp32_uart.h"
 #include "hw/xtensa/esp8266/esp8266_gpio.h"
 #include "hw/xtensa/esp8266/esp8266_frc1.h"
 #include "hw/xtensa/esp_common/esp32_slc.h"

@@ -100,7 +100,7 @@ static void esp32_i2c_event( void* opaque ) // Timer event
 
     //printf("Qemu: esp32_i2c_event %i %lu\n", s->lastOpcode, getQemu_ps() ); fflush( stdout );
 
-    uint64_t status = readReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_STATUS );
+    /// uint64_t status = readReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_STATUS );
     /// TODO: get ACK from status
 
     switch( s->lastOpcode )

@@ -75,7 +75,8 @@ static void esp32s3_uart_write(void *opaque, hwaddr addr,
             s->parent.tx_empty_threshold = FIELD_EX32(value, ESP32S3_UART_CONF1, TXFIFO_EMPTY_THRHD);
             s->parent.rx_full_threshold = FIELD_EX32(value, ESP32S3_UART_CONF1, RXFIFO_FULL_THRHD);
 
-            esp32_uart_set_rx_timeout(&s->parent);
+            /// FIXME:
+            /// esp32_uart_set_rx_timeout(&s->parent);
             esp32_uart_update_irq(&s->parent);
             break;
 

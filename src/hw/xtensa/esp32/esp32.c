@@ -91,7 +91,7 @@ static const struct MemmapEntry {
 void setInterrupt(void)
 {
     uint8_t irqNumber = m_arena->irqNumber;
-    uint8_t irqLevel  = m_arena->irqLevel;
+    uint64_t irqLevel = m_arena->irqLevel;
 
     m_arena->irqNumber = 0;
     //m_arena->irqLevel  = 0;
@@ -99,9 +99,18 @@ void setInterrupt(void)
     DeviceState* intmatrix_dev = DEVICE( &esp32SOC->intmatrix );
     qemu_irq irq = qdev_get_gpio_in( intmatrix_dev, irqNumber);
 
-    printf("Qemu: setInterrupt %i %i", irqNumber, irqLevel ); fflush( stdout );
-    if( irq ) qemu_set_irq( irq, irqLevel );
-    //else      printf(" Not found\n" );
+    printf("Qemu: setInterrupt %u %llu", (unsigned)irqNumber,
+           (unsigned long long)irqLevel ); fflush( stdout );
+    if( irq ) {
+        if( irqNumber >= ETS_UART0_INTR_SOURCE &&
+            irqNumber < ETS_UART0_INTR_SOURCE + ESP32_UART_COUNT ) {
+            uart_set_interrupt( &esp32SOC->uart[irqNumber - ETS_UART0_INTR_SOURCE], irqLevel );
+        } else {
+            qemu_set_irq( irq, irqLevel );
+        }
+    } else {
+        printf(" Not found\n");
+    }
 }
 
 static void remove_cpu_watchpoints(XtensaCPU* xcs)
