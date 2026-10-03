@@ -153,12 +153,14 @@ static void stm32_flash_realize(DeviceState *dev, Error **errp)
     }
 }
 
-static void
-stm32_flash_reset(DeviceState *ds)
+static void stm32_flash_reset(DeviceState *ds)
 {
     Stm32Flash *s = STM32_FLASH(ds);
 
-    printf("reset is called!\n\n");
+    printf("Qemu: reset is called!\n\n");
+    printf("Qemu: flash reset SP=%08x PC=%08x\n",
+           (unsigned)s->SP_init,
+           (unsigned)s->PC_init);
 
     //ARM M3 FLASH reset
     ARMCPU *cpu = ARM_CPU(qemu_get_cpu(0));

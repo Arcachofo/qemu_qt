@@ -713,8 +713,6 @@ static void stm32_rcc_hclk_upd_irq_handler(void *opaque, int n, int level)
 
         updtCpuFreqHz( hclk_freq );
 
-        /// hclk_freq *= 3; // FIXME simulation run slow after qemu updated.
-
         //double ps_instr = (double)hclk_freq/1000000;
         //ps_instr = 1000000/ps_instr;
         //m_arena->ps_per_inst = ps_instr;
@@ -727,11 +725,13 @@ static void stm32_rcc_hclk_upd_irq_handler(void *opaque, int n, int level)
         clktree_set_selected_input( s->PCLK1, 0 );
         clktree_set_selected_input( s->PCLK2, 0 );
 
+        uint64_t now = getQemu_ps();
+        if( now == 0 ) now = 5;     // hack to proccess event at time=0
         waitForSynch();
         m_arena->regData = clktree_get_output_freq( s->PCLK1 );
         m_arena->regAddr = clktree_get_output_freq( s->PCLK2 );
         m_arena->simuAction = SIM_FREQ;
-        m_arena->simuTime = getQemu_ps();
+        m_arena->simuTime = now;
 
         printf("Qemu: APB1 freq: %f MHz\n", (double)m_arena->regData/1000000.0 );
         printf("Qemu: APB2 freq: %f MHz\n", (double)m_arena->regAddr/1000000.0 );

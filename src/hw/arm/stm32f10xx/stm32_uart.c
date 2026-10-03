@@ -45,8 +45,8 @@
 
 #define CR1_OFFSET 0x0c
 #define CR1_UE_BIT    13
-//#define CR1_M_BIT     12
-//#define CR1_PCE_BIT   10
+#define CR1_M_BIT     12
+#define CR1_PCE_BIT   10
 //#define CR1_PS_BIT     9
 #define CR1_TXEIE_BIT  7
 #define CR1_TCIE_BIT   6
@@ -116,6 +116,25 @@ struct Stm32Uart {
   int number;
 };
 
+static void stm32_uart_frame_time_update( Stm32Uart *s )
+{
+    uint32_t data_bits = (s->CR1_r & 1<<CR1_M_BIT) ? 9 : 8;
+    uint32_t parity_bits = (s->CR1_r & 1<<CR1_PCE_BIT) ? 1 : 0;
+    uint32_t stop_bits_x2;
+
+    switch( (s->CR2_r & CR2_r_STOP_MASK) >> CR2_r_STOP_START )
+    {
+    case 1:  stop_bits_x2 = 1; break; // 0.5 stop bits
+    case 2:  stop_bits_x2 = 4; break; // 2 stop bits
+    case 3:  stop_bits_x2 = 3; break; // 1.5 stop bits
+    default: stop_bits_x2 = 2; break; // 1 stop bit
+    }
+
+    /* Use half-bits so the 0.5 and 1.5 stop-bit modes stay exact. */
+    uint32_t frame_bits_x2 = 2 + 2 * data_bits + 2 * parity_bits + stop_bits_x2;
+    s->ns_per_char = 1+(frame_bits_x2 * 1000000000LL) / (2 * s->bits_per_sec); // Give 1 extra ns to avoid rounding errors.
+}
+
 static void stm32_uart_baud_update( Stm32Uart *s ) // Update the baud rate based on the USART's peripheral clock frequency.
 {
     uint32_t clk_freq = stm32_rcc_get_periph_freq( s->stm32_rcc, s->periph );
@@ -123,17 +142,9 @@ static void stm32_uart_baud_update( Stm32Uart *s ) // Update the baud rate based
     if( s->BRR_r && clk_freq ) s->bits_per_sec = clk_freq / s->BRR_r;
     else                       s->bits_per_sec = 9600; //use 0 cause simulation freeze because use timer with 0 delay
 
-    /* We assume 10 bits per character. This may not be exactly accurate depending on settings, but it should be good enough. */
-    s->ns_per_char = 10 * 1000000000LL / s->bits_per_sec;
+    stm32_uart_frame_time_update( s );
 
-    /// if( !m_arena->running ) return;   // check if simulation is still running
-
-    /// m_arena->simuAction = SIM_USART;
-    /// m_arena->data8  = STM32_USART_BAUD;
-    /// m_arena->data16 = s->number;          // Uart number
-    /// m_arena->data32 = s->bits_per_sec;
-
-    /// doAction();
+    writeReg( (s->iomem.addr & 0x000FFFFF)+BRR_OFFSET, s->BRR_r );
 }
 
 static void stm32_uart_clk_irq_handler( void *opaque, int n, int level ) // Handle a change in the peripheral clock.
@@ -158,25 +169,14 @@ static void stm32_uart_update_irq( Stm32Uart *s ) // Called whenever an interrup
     }
 }
 
-static void stm32_uart_start_tx( Stm32Uart *s );
-
-static void stm32_uart_tx_complete( Stm32Uart *s ) /* Routine to be called when a transmit is complete. */
-{
-    if( s->SR_TXE ) {              // Buffer is empty
-        s->SR_TC = 1<<SR_TC_BIT;   // Mark the transmit complete
-    }
-    else {                         // Buffer not empty.
-        s->SR_TXE = 1<<SR_TXE_BIT; // Mark transmit buffer empty
-        stm32_uart_start_tx( s );  // start transmitting
-    }
-    stm32_uart_update_irq(s);
-}
-
+//static void stm32_uart_start_tx( Stm32Uart *s );
 static void stm32_uart_start_tx( Stm32Uart *s ) // Start transmitting a byte.
 {
     if( !s->CR1_UE || !s->CR1_TE ) return; // Transmitter disabled
 
     s->SR_TC = 0; // Reset the Transmission Complete flag to indicate a transmit is in progress.
+
+    writeReg( (s->iomem.addr & 0x000FFFFF)+DR_OFFSET, s->TDR_r );
 
     /// if( !m_arena->running ) return;       // check if simulation is still running
 
@@ -189,6 +189,18 @@ static void stm32_uart_start_tx( Stm32Uart *s ) // Start transmitting a byte.
 
     uint64_t time_ns = qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL );
     timer_mod( s->tx_timer, time_ns + s->ns_per_char ); // Start the transmit delay timer.
+}
+
+static void stm32_uart_tx_complete( Stm32Uart *s ) /* Routine to be called when a transmit is complete. */
+{
+    if( s->SR_TXE ) {              // Buffer is empty
+        s->SR_TC = 1<<SR_TC_BIT;   // Mark the transmit complete
+    }
+    else {                         // Buffer not empty.
+        s->SR_TXE = 1<<SR_TXE_BIT; // Mark transmit buffer empty
+        stm32_uart_start_tx( s );  // start transmitting
+    }
+    stm32_uart_update_irq(s);
 }
 
 //static void stm32_uart_rx_timer_expire( void *opaque ) // Receive delay complete, mark the receive as complete
@@ -225,10 +237,12 @@ static void stm32_uart_tx_dma_timer_expire( void *opaque ) /* DMA tx delay */
 
 // ----- Sim Actions -----------------------------------------------
 
-static void stm32_uart_receive( Stm32Uart* s, const uint8_t data )
+static void stm32_uart_receive( Stm32Uart* s, const uint64_t data )
 {
     //printf("Qemu: stm32_uart_receive %u %u\n", s->number, data );
     //printf("      at time %lu\n", getQemu_ps() ); fflush( stdout );
+
+    bool data_accepted = false;
 
     if( s->CR1_UE && s->CR1_RE ) // Module is enabled
     {
@@ -236,13 +250,16 @@ static void stm32_uart_receive( Stm32Uart* s, const uint8_t data )
         {
             s->SR_ORE = 1<<SR_ORE_BIT;
             s->sr_read_with_ore = false;
+        }else{
+            s->RDR_r = data;             // Save data to buffer
+            s->SR_RXNE = 1<<SR_RXNE_BIT; // Mark the buffer as not empty.
+            data_accepted = true;
         }
-        s->RDR_r = data;             // Save data to buffer
-        s->SR_RXNE = 1<<SR_RXNE_BIT; // Mark the buffer as not empty.
+
         stm32_uart_update_irq(s);
     }
 
-    if( s->CR3_r & CR3_r_DMAR_BIT )  // DMA operation
+    if( data_accepted && (s->CR3_r & CR3_r_DMAR_BIT) )  // DMA operation for accepted data
     {
         qemu_set_irq(*stm32_DMA1_irq, 0x00000010);
         qemu_set_irq(*stm32_DMA1_irq, 0x00000000);
@@ -260,6 +277,14 @@ void stm32_uart_action( Stm32Uart* s )
     /// }
 }
 
+
+void stm32_uart_set_interrupt( Stm32Uart *s, uint64_t irqLevel )
+{
+    if( irqLevel & 1<<SR_RXNE_BIT ){
+        uint32_t data = irqLevel>>8;
+        stm32_uart_receive( s, data );
+    }
+}
 
 
 /* REGISTER IMPLEMENTATION */
@@ -294,6 +319,7 @@ inline static void stm32_uart_DR_read( Stm32Uart *s )
 
 inline static void stm32_uart_DR_write( Stm32Uart *s, uint32_t new_DR )
 {
+    //printf("Qemu: stm32_uart_DR_write %i -> ", new_DR ); fflush( stdout );
     s->TDR_r = new_DR & 0x000001ff;
 
     if( s->SR_TC ) stm32_uart_start_tx( s ); // Transmission Complete bit is set, transmission can immediately start.
@@ -321,22 +347,19 @@ inline static void stm32_uart_CR1_write( Stm32Uart *s, uint32_t new_CR1 )
     s->CR1_RE = (new_CR1 & 1<<CR1_RE_BIT);
 
     s->CR1_r = new_CR1 & 0x00003fff;
+    stm32_uart_frame_time_update( s );
 
     stm32_uart_update_irq( s );
 
-    /// if( !m_arena->running ) return;   // check if simulation is still running
-
-    /// m_arena->simuAction = SIM_USART;
-    /// m_arena->data8  = STM32_USART_CR1;
-    /// m_arena->data16 = s->number;          // Uart number
-    /// m_arena->data32 = s->CR1_r;
-
-    /// doAction();
+    writeReg( (s->iomem.addr & 0x000FFFFF)+CR1_OFFSET, new_CR1 );
 }
 
 inline static void stm32_uart_CR2_write( Stm32Uart *s, uint32_t new_CR2 )
 {
     s->CR2_r = new_CR2 & 0x00007f7f;
+    stm32_uart_frame_time_update( s );
+
+    writeReg( (s->iomem.addr & 0x000FFFFF)+CR2_OFFSET, new_CR2 );
 }
 
 inline static void stm32_uart_CR3_write( Stm32Uart *s, uint32_t new_CR3 )
@@ -375,6 +398,8 @@ static void stm32_uart_reset( DeviceState *dev )
 static uint64_t stm32_uart_read( void *opaque, hwaddr offset, unsigned size )
 {
     Stm32Uart *s = (Stm32Uart *)opaque;
+
+    //printf("Qemu: stm32_uart_read %u %u\n", s->number, offset );
 
     switch( offset & 0xfffffffc ) {
         case SR_OFFSET:  stm32_uart_SR_read(s); return s->SR_r; //extract64(stm32_uart_SR_read(s), start, length);

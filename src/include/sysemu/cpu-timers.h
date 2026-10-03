@@ -51,6 +51,10 @@ int64_t icount_get_ns(void);
 
 /* return the virtual CPU time in ps, based on the instruction counter. */
 uint64_t icount_get_ps(void);
+
+/* return the active picoseconds-per-instruction conversion */
+double icount_get_ps_per_inst(void);
+void icount_set_ps_per_inst(double value);
 /*
  * convert an instruction counter value to ns, based on the icount shift.
  * This shift is set as a fixed value with the icount "shift" option

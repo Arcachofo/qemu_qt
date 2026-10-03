@@ -24,8 +24,8 @@ typedef struct STM32Periph{
 
 typedef struct STM32Model{
     uint32_t oscFreq;
-    uint16_t flashSize;
-    uint8_t ramSize;
+    uint32_t flashSize;
+    uint32_t ramSize;
     uint8_t gpioN;
     uint8_t uartN;
     uint8_t i2cN;
@@ -106,7 +106,7 @@ static STM32Model_t stm32_get_model( uint32_t id )
     }
 
 
-    STM32Model_t model = { oscFreq, flashSize, ramSize, periph.gpio, periph.uart
+    STM32Model_t model = { oscFreq, flashSize*1024, ramSize*1024, periph.gpio, periph.uart
                           , periph.i2c, periph.spi, periph.timer, periph.adc };
     return model;
 }

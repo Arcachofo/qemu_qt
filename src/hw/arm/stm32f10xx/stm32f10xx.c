@@ -33,7 +33,7 @@
 #include "hw/irq.h"
 #include "hw/arm/boot.h"
 
-//#include "sysemu/cpu-timers.h"
+#include "sysemu/cpu-timers.h"
 #include "system/simuliface.h"
 
 
@@ -75,7 +75,7 @@ struct Stm32F1xxState {
     qemu_irq irqs[ARMV7M_NUM_IRQS];
 
     DeviceState *gpio[7];
-    DeviceState *uart[5];
+    Stm32Uart*  uart[5];
     DeviceState *i2c[2];
     DeviceState *spi[3];
     Stm32Timer* timer[8];
@@ -108,103 +108,46 @@ Stm32F1xxState* mcu;
 
 void setInterrupt(void)
 {
-    uint8_t irqNumber = m_arena->irqNumber;
-    uint8_t irqLevel  = m_arena->irqLevel;
+    uint64_t irqNumber = m_arena->irqNumber;
+    uint64_t irqLevel  = m_arena->irqLevel;
 
     m_arena->irqNumber = 0;
     //m_arena->irqLevel  = 0;
 
     qemu_irq irq = mcu->irqs[irqNumber];
-    //printf("Qemu: setInterrupt %i %i", irqNumber, level ); fflush( stdout );
-    if( irq ) qemu_set_irq( irq, irqLevel );
-    //else      printf(" Not found\n" );
+    //printf("Qemu: setInterrupt %lu %lu\n", irqNumber, irqLevel );
+    if( irq ){
+        switch( irqNumber ) {
+        case 37: stm32_uart_set_interrupt( mcu->uart[0], irqLevel ); break;
+        case 38: stm32_uart_set_interrupt( mcu->uart[1], irqLevel ); break;
+        case 39: stm32_uart_set_interrupt( mcu->uart[2], irqLevel ); break;
+        case 52: stm32_uart_set_interrupt( mcu->uart[3], irqLevel ); break;
+        case 53: stm32_uart_set_interrupt( mcu->uart[4], irqLevel ); break;
+        default: qemu_set_irq( irq, irqLevel );
+        }
+    }
+    else printf("Qemu: Interrupt Not found %lu\n", irqNumber );
+    fflush( stdout );
 }
 
-static uint64_t stm32_ioMem_read( void *arg, hwaddr offset, unsigned size )
-{
-    uint64_t value = readReg( offset );
-    //printf("Qemu: stm32_ioMem_read %lu %lu\n", offset, value ); fflush( stdout );
-    return value;
-}
-
-static void stm32_ioMem_write( void *arg, hwaddr offset, uint64_t data, unsigned size )
-{
-    //printf("\nQemu: stm32_ioMem_write %lu %lu\n", offset, data ); fflush( stdout );
-    writeReg( offset, data );
-}
-
-static const MemoryRegionOps stm32_ioMem_ops = {
-    .read  = stm32_ioMem_read,
-    .write = stm32_ioMem_write,
-    .endianness = DEVICE_NATIVE_ENDIAN
-};
-
-/// static STM32Model_t stm32_f10xx_get_model( uint32_t id )
-/// {
-///     //printf("stm32_get_model %i\n", id); fflush( stdout );
-///     uint32_t oscFreq ;
-///     uint16_t flashSize;
-///     uint8_t  ramSize;
-///
-///     uint8_t family = (id & 0xFF0000) >> 16;
-///     uint8_t variant = id & 0x0000FF;
-///
-///     //printf("stm32_get_model %i %i\n", family, variant); fflush( stdout );
-///
-///     switch( family )
-///     {
-///     case 1: // F101
-///     {
-///         oscFreq = 4500000; break;
-///         switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
-///         {
-///         case 0: flashSize =  16; ramSize =  6; break; // 4
-///         case 1: flashSize =  32; ramSize = 10; break; // 6
-///         case 2: flashSize =  64; ramSize = 20; break; // 8
-///         case 3: flashSize = 128; ramSize = 20; break; // B
-///         case 4: flashSize = 256; ramSize = 48; break; // C
-///         case 5: flashSize = 384; ramSize = 64; break; // D
-///         case 6: flashSize = 512; ramSize = 64; break; // E
-///
-///         default: flashSize = 512; ramSize = 64; break; // E
-///         }
-///     }break;
-///     case 2: // F102
-///     {
-///         oscFreq = 6000000; break;
-///         switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
-///         {
-///         case 0: flashSize =  16; ramSize =  6; break; // 4
-///         case 1: flashSize =  32; ramSize = 10; break; // 6
-///         case 2: flashSize =  64; ramSize = 20; break; // 8
-///         case 3: flashSize = 128; ramSize = 20; break; // B
-///
-///         default: flashSize = 128; ramSize = 20; break; // B
-///         }
-///     }break;
-///     case 3: // F103
-///     {
-///         oscFreq = 8000000; break;
-///         switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
-///         {
-///         case 0: flashSize =  16; ramSize =  6; break; // 4
-///         case 1: flashSize =  32; ramSize = 10; break; // 6
-///         case 2: flashSize =  64; ramSize = 20; break; // 8
-///         case 3: flashSize = 128; ramSize = 20; break; // B
-///         case 4: flashSize = 256; ramSize = 48; break; // C
-///         case 5: flashSize = 384; ramSize = 64; break; // D
-///         case 6: flashSize = 512; ramSize = 64; break; // E
-///
-///         default: flashSize = 128; ramSize = 20; break; // B
-///         }
-///     } break;
-///     default:
-///         oscFreq = 8000000; flashSize = 128; ramSize = 20; break; // F103x8
-///     }
-///
-///     STM32Model_t model = { oscFreq, flashSize*1024, ramSize*1024 };
-///     return model;
-/// }
+//static uint64_t stm32_ioMem_read( void *arg, hwaddr offset, unsigned size )
+//{
+//    uint64_t value = readReg( offset );
+//    //printf("Qemu: stm32_ioMem_read %lu %lu\n", offset, value ); fflush( stdout );
+//    return value;
+//}
+//
+//static void stm32_ioMem_write( void *arg, hwaddr offset, uint64_t data, unsigned size )
+//{
+//    //printf("\nQemu: stm32_ioMem_write %lu %lu\n", offset, data ); fflush( stdout );
+//    writeReg( offset, data );
+//}
+//
+//static const MemoryRegionOps stm32_ioMem_ops = {
+//    .read  = stm32_ioMem_read,
+//    .write = stm32_ioMem_write,
+//    .endianness = DEVICE_NATIVE_ENDIAN
+//};
 
 /* COMMON */
 
@@ -289,17 +232,16 @@ static void create_adc_dev(Object *stm32_container, stm32_periph_t periph,
     // qdev_prop_set_ptr(adc_dev, "stm32_rcc", rcc_dev);      // jmf : pourquoi ?
     stm32_adc_set_rcc(STM32_ADC(adc_dev), STM32_RCC(rcc_dev));
 
-    // object_property_set_link(OBJECT(adc_dev), "stm32_rcc", OBJECT(rcc_dev),
-    // NULL); qdev_prop_set_ptr(adc_dev, "stm32_gpio", gpio_dev);
-    // object_property_set_link(OBJECT(adc_dev), "stm32_gpio", OBJECT(gpio_dev),
-    // NULL);
+    // object_property_set_link(OBJECT(adc_dev), "stm32_rcc", OBJECT(rcc_dev), NULL);
+    //qdev_prop_set_ptr(adc_dev, "stm32_gpio", gpio_dev);
+    // object_property_set_link(OBJECT(adc_dev), "stm32_gpio", OBJECT(gpio_dev), NULL);
     stm32_adc_set_gpio(STM32_ADC(adc_dev), (Stm32Gpio **)gpio_dev);
     snprintf(child_name, sizeof(child_name), "adc[%i]", adc_num);
     object_property_add_child(stm32_container, child_name, OBJECT(adc_dev));
     if( !sysbus_realize(SYS_BUS_DEVICE(adc_dev), errp)) {
         return;
     }
-    stm32_init_periph(adc_dev, periph, addr, irq);
+    stm32_init_periph( adc_dev, periph, addr, irq );
 }
 
 static void create_rtc_dev(Object *stm32_container, stm32_periph_t periph,
@@ -317,8 +259,8 @@ static void create_rtc_dev(Object *stm32_container, stm32_periph_t periph,
     if( !sysbus_realize(SYS_BUS_DEVICE(rtc_dev), errp) )
         return;
 
-    stm32_init_periph(rtc_dev, periph, addr, irq);
-    sysbus_connect_irq(SYS_BUS_DEVICE(rtc_dev), 1, alarm_irq);
+    stm32_init_periph( rtc_dev, periph, addr, irq );
+    sysbus_connect_irq( SYS_BUS_DEVICE(rtc_dev), 1, alarm_irq );
 }
 
 static void create_dac_dev(Object *stm32_container, stm32_periph_t periph,
@@ -338,7 +280,7 @@ static void create_dac_dev(Object *stm32_container, stm32_periph_t periph,
     if( !sysbus_realize(SYS_BUS_DEVICE(dac_dev), errp))
         return;
 
-    stm32_init_periph(dac_dev, periph, addr, irq);
+    stm32_init_periph( dac_dev, periph, addr, irq );
 }
 /*
 static uint64_t kernel_load_translate_fn(void *opaque, uint64_t from_addr) {
@@ -392,10 +334,6 @@ static const MemoryRegionOps dwt_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
-
-
-
-
 static void stm32f10xx_soc_initfn( Object *obj )
 {
     Stm32F1xxState *s = STM32F1XX_SOC(obj);
@@ -416,6 +354,7 @@ static void stm32_f10xx_init_machine( MachineState *machine )
     Clock* sysclk = clock_new( OBJECT(machine), "SYSCLK");
     clock_set_hz( sysclk, SYSCLK_FRQ );
     mcu->model = stm32_get_model( m_arena->regData ); // 0x030202
+    printf("Qemu:   flash %i bytes\n", mcu->model.flashSize );
 
     /// STM32Model_t model = stm32_f10xx_get_model( m_arena->regData ); // 0x030202
 
@@ -502,12 +441,6 @@ static void stm32f10xx_soc_realize( DeviceState *dev_soc, Error **errp )
 
     if( !sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), errp))
       return;
-
-    // Init Peripheral region
-    /// Now we implement peripheral by peripheral
-    /// memory_region_init_io( &s->ioMem, NULL, &stm32_ioMem_ops, s, "STM32F1XX.perif", IOMEM_SIZE );
-    /// memory_region_add_subregion( system_memory, IOMEM_BASE_ADDRESS, &s->ioMem );
-
 
     // Clock
     DeviceState *rcc_dev = qdev_new("stm32-rcc");

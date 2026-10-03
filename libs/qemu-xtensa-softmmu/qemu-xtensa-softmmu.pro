@@ -126,6 +126,7 @@ SOURCES += \
     $$PWD/../../src/hw/xtensa/esp32/esp32_gpio.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_i2c.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_spi.c \
+    $$PWD/../../src/hw/xtensa/esp32/esp32_rmt.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_frc_timer.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_timg.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_efuse.c \

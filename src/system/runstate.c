@@ -845,6 +845,7 @@ int qemu_main_loop(void)
 
         if( m_arena->irqNumber ) setInterrupt();
 
+        //printf("Qemu: ----------\n");
         //printf("Qemu: qemu_main_loop %lu\n", getQemu_ps() );
     }
 

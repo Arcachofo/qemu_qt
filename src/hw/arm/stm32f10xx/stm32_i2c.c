@@ -262,6 +262,8 @@ static void stm32_i2c_write_CR1( stm32I2c *s, uint16_t newCR1 )
         s->I2C_SR2 = 0;
     }
 
+    writeReg( (s->iomem.addr & 0x000FFFFF)+I2C_CR1_OFFSET, newCR1 );
+
     /// if( !m_arena->running ) return;
 
     /// m_arena->simuAction = SIM_I2C;
@@ -280,6 +282,8 @@ static void stm32_i2c_write_CR2( stm32I2c *s, uint16_t newCR2 )
     uint16_t freqMHz = newCR2 & 0b111111;
     if( freqMHz < 2 ) freqMHz = 2;        // Minimum allowed frequency is 2 MHz
 
+    writeReg( (s->iomem.addr & 0x000FFFFF)+I2C_CR2_OFFSET, newCR2 );
+
     /// if( !m_arena->running ) return;
 
     /// m_arena->simuAction = SIM_I2C;
@@ -297,6 +301,8 @@ static void stm32_i2c_write_DR( stm32I2c *s, uint16_t newDR )
         s->I2C_SR1 &= ~RxNE_bit;
         //s->I2C_SR1 &= ~BTF_bit;
         s->I2C_SR1 |= BTF_bit;
+
+        writeReg( (s->iomem.addr & 0x000FFFFF)+I2C_DR_OFFSET, newDR | 1<<15 );
 
         /// if( !m_arena->running ) return;
         /// m_arena->simuAction = SIM_I2C;
@@ -322,6 +328,8 @@ static void stm32_i2c_write_DR( stm32I2c *s, uint16_t newDR )
             s->I2C_SR1 &= ~RxNE_bit;
         }
 
+        writeReg( (s->iomem.addr & 0x000FFFFF)+I2C_DR_OFFSET, newDR );
+
         /// if( !m_arena->running ) return;
 
         /// m_arena->simuAction = SIM_I2C;
@@ -338,7 +346,7 @@ static void stm32_i2c_write(void *arg, hwaddr offset, uint64_t data, unsigned si
     stm32I2c *s = (stm32I2c *)arg;
 
     DPRINTF("%s %s: register %s, data: 0x%lx, size:%d\n", __func__, s->busdev.parent_obj.id, reg_name, data, size);
-
+    //printf("stm32_i2c_write 0x%lx 0x%lx\n", offset, data );
     switch (offset) {
     case I2C_CR1_OFFSET: stm32_i2c_write_CR1( s, data ); break;
     case I2C_CR2_OFFSET: stm32_i2c_write_CR2( s, data ); break;

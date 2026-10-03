@@ -55,6 +55,16 @@ ICountMode use_icount = ICOUNT_DISABLED;
 
 double ps_per_inst = 25000; //4166.666667;
 
+double icount_get_ps_per_inst(void)
+{
+    return ps_per_inst;
+}
+
+void icount_set_ps_per_inst(double value)
+{
+    ps_per_inst = value;
+}
+
 static void icount_enable_precise(void)
 {
     /* Fixed conversion of insn to ns via "shift" option */
@@ -114,18 +124,31 @@ static int64_t icount_get_raw_locked(void)
             error_report("Bad icount read");
             exit(1);
         }
-        icount_update_locked(cpu); /* Take into account what has run */
+        icount_update_locked( cpu ); /* Take into account what has run */
     }
+    //else printf("Qemu: no cpu running %lu\n", cpu);
 
     return qatomic_read_i64(&timers_state.qemu_icount); /* The read is protected by the seqlock, but needs atomic64 to avoid UB */
 }
 
 static int64_t icount_get_ns_locked(void) // -------------------------------------------
 {
+static double lastTime = 0;
+static int64_t lastIcount = 0;
+
     int64_t icount = icount_get_raw_locked();
-//printf( "Qemu: icount_get_locked %li %li\n", timers_state.qemu_icount_bias, icount );
-    return qatomic_read_i64( &timers_state.qemu_icount_bias ) + icount_to_ns(icount );
-   //return icount_to_ns(icount);
+
+    if( icount == lastIcount ) return (int64_t)lastTime;
+    double executed = icount - lastIcount;
+    double newTime = lastTime + (executed * ps_per_inst)/1000;
+
+    lastTime = newTime;
+    lastIcount = icount;
+
+ //printf( "Qemu: icount_get_locked %li %li\n", timers_state.qemu_icount_bias, icount );
+
+    //return qatomic_read_i64( &timers_state.qemu_icount_bias ) + icount_to_ns(icount );
+    return (int64_t)newTime;
 }
 
 int64_t icount_get_raw(void)
@@ -180,31 +203,8 @@ uint64_t icount_get_ps(void)
 
 int64_t icount_to_ns( int64_t icount )
 {
-static double lastTime = 0;
-static int64_t lastIcount = 0;
-//printf( "Qemu: icount_to_ns %li\n", icount );
-    if( icount == lastIcount ) return (int64_t)lastTime;
-    double executed = icount - lastIcount;
-
-    //if( psPerInst == 0 )
-    //{
-    //    psPerInst = m_arena->ps_per_inst;
-    //    //printf( "Qemu: icount_to_ns psPerInst == 0 %f\n", psPerInst ); fflush( stdout );
-    //}
-    double newTime = lastTime + (executed * ps_per_inst)/1000;
-    /// double newTime = lastTime + (executed * m_arena->ps_per_inst)/1000;
-    //if( newTime < 10000000 ) printf( "Qemu: icount_to_ns %f %li %f %f\n", executed, icount, lastTime, newTime );
-    lastTime = newTime;
-    lastIcount = icount;
-
-    //printf( "Qemu: icount_to_ns pspin %f exec %f time %f\n", m_arena->ps_per_inst, executed, newTime-lastTime ); fflush( stdout );
-
-    //int64_t count = icDoub/1000;
-
-    //icount *= qatomic_read(&timers_state.icount_time_shift);
-    //printf("icount_to_ns %li %f\n", icount, icDoub ); fflush( stdout );
-    //printf("icount_to_ns %f\n", icDoub ); fflush( stdout );
-
+    double newTime =  (icount * ps_per_inst)/1000;
+    printf( "Qemu: icount_to_ns");
     return (int64_t)newTime;
 }
 

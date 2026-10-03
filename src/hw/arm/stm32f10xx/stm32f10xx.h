@@ -306,6 +306,7 @@ typedef struct Stm32Uart Stm32Uart;
 
 void stm32_uart_set_rcc( Stm32Uart *uart, Stm32Rcc* rcc );
 void stm32_uart_set_number(Stm32Uart *uart, int uart_num);
+void stm32_uart_set_interrupt( Stm32Uart *s, uint64_t irqLevel );
 
 /* Timer */
 typedef struct Stm32Timer Stm32Timer;
