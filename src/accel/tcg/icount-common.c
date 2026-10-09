@@ -50,19 +50,53 @@ static bool icount_sleep = true;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 0xFFFFFFFF//10
 
+/* Build with -DICOUNT_DIAGNOSTICS=1 to enable ICOUNT diagnostic logging. */
+#ifndef ICOUNT_DIAGNOSTICS
+#define ICOUNT_DIAGNOSTICS 0
+#endif
+
 /* Do not count executed instructions */
 ICountMode use_icount = ICOUNT_DISABLED;
 
 double ps_per_inst = 25000; //4166.666667;
+#if ICOUNT_DIAGNOSTICS
+static int64_t icount_observed_high_water;
+
+static int64_t icount_track_high_water(int64_t value)
+{
+    int64_t high = qatomic_read_i64(&icount_observed_high_water);
+
+    while (value > high) {
+        int64_t old = qatomic_cmpxchg(&icount_observed_high_water, high, value);
+        if (old == high) {
+            return value;
+        }
+        high = old;
+    }
+    return high;
+}
+#endif
 
 double icount_get_ps_per_inst(void)
 {
-    return ps_per_inst;
+    double value;
+    unsigned start;
+
+    do {
+        start = seqlock_read_begin(&timers_state.vm_clock_seqlock);
+        value = ps_per_inst;
+    } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
+
+    return value;
 }
 
 void icount_set_ps_per_inst(double value)
 {
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
     ps_per_inst = value;
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
 }
 
 static void icount_enable_precise(void)
@@ -93,12 +127,41 @@ static int64_t icount_get_executed(CPUState *cpu)
  * account executed instructions. This is done by the TCG vCPU
  * thread so the main-loop can see time has moved forward.
  */
+#if ICOUNT_DIAGNOSTICS
+static void icount_update_locked(CPUState *cpu, const char *source)
+#else
 static void icount_update_locked(CPUState *cpu)
+#endif
 {
+    int64_t count_before = qatomic_read_i64(&timers_state.qemu_icount);
+#if ICOUNT_DIAGNOSTICS
+    int64_t bias = qatomic_read_i64(&timers_state.qemu_icount_bias);
+    int64_t high_before = qatomic_read_i64(&icount_observed_high_water);
+#endif
     int64_t executed = icount_get_executed(cpu);
+    int64_t count_computed = count_before + executed;
+
     cpu->icount_budget -= executed;
 
-    qatomic_set_i64(&timers_state.qemu_icount, timers_state.qemu_icount + executed);
+    qatomic_set_i64(&timers_state.qemu_icount, count_computed);
+
+#if ICOUNT_DIAGNOSTICS
+    int64_t count_after = qatomic_read_i64(&timers_state.qemu_icount);
+    int64_t high_after = icount_track_high_water(count_after + bias);
+    if (executed < 0 || count_before + bias < high_before ||
+        count_after + bias < high_before || count_after != count_computed) {
+        printf("QEMU ICOUNT UPDATE anomaly: source=%s thread=%d cpu=%p cpu_index=%d running=%d executed=%lld budget=%lld low=%u extra=%lld count_before=%lld computed=%lld count_after=%lld bias=%lld high_before=%lld high_after=%lld\n",
+               source, qemu_get_thread_id(), cpu, cpu->cpu_index,
+               cpu->running, (long long)executed,
+               (long long)(cpu->icount_budget + executed),
+               cpu->neg.icount_decr.u16.low,
+               (long long)cpu->icount_extra,
+               (long long)count_before, (long long)count_computed,
+               (long long)count_after, (long long)bias,
+               (long long)high_before, (long long)high_after);
+        fflush(stdout);
+    }
+#endif
 
     //printf( "Qemu: icount_update_locked %li %li\n", executed, timers_state.qemu_icount );
 }
@@ -111,7 +174,11 @@ static void icount_update_locked(CPUState *cpu)
 void icount_update(CPUState *cpu)
 {
     seqlock_write_lock( &timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock );
+#if ICOUNT_DIAGNOSTICS
+    icount_update_locked(cpu, "icount_update");
+#else
     icount_update_locked(cpu);
+#endif
     seqlock_write_unlock( &timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock );
 }
 
@@ -124,7 +191,12 @@ static int64_t icount_get_raw_locked(void)
             error_report("Bad icount read");
             exit(1);
         }
-        icount_update_locked( cpu ); /* Take into account what has run */
+#if ICOUNT_DIAGNOSTICS
+        icount_update_locked(cpu, "icount_get_raw_locked");
+#else
+        icount_update_locked(cpu);
+#endif
+        /* Take into account what has run. */
     }
     //else printf("Qemu: no cpu running %lu\n", cpu);
 
@@ -135,52 +207,75 @@ static int64_t icount_get_ns_locked(void) // -----------------------------------
 {
 static double lastTime = 0;
 static int64_t lastIcount = 0;
+#if ICOUNT_DIAGNOSTICS
+static int lastTimeWriterTid;
+//static int64_t lastBias = 0;
+#endif
 
-    int64_t icount = icount_get_raw_locked();
+    int64_t bias =qatomic_read_i64( &timers_state.qemu_icount_bias);
+
+    int64_t icount = icount_get_raw_locked() + bias;
+#if ICOUNT_DIAGNOSTICS
+    int64_t high_water = icount_track_high_water(icount);
+#endif
 
     if( icount == lastIcount ) return (int64_t)lastTime;
+
+#if ICOUNT_DIAGNOSTICS
+    int64_t previousIcount = lastIcount;
+    double previousTime = lastTime;
+    int previousWriterTid = lastTimeWriterTid;
+    int currentTid = qemu_get_thread_id();
+#endif
     double executed = icount - lastIcount;
     double newTime = lastTime + (executed * ps_per_inst)/1000;
 
+#if ICOUNT_DIAGNOSTICS
+    if( icount < previousIcount || newTime < previousTime )
+    {
+        printf("QEMU ICOUNT TIME REGRESSION: thread=%d previous_thread=%d cpu=%p icount=%lld previous_icount=%lld raw_icount=%lld bias=%lld high_water=%lld ps_per_inst=%.3f time_ns=%.3f previous_time_ns=%.3f\n",
+               currentTid, previousWriterTid, current_cpu, (long long)icount,
+               (long long)previousIcount, (long long)(icount - bias),
+               (long long)bias, (long long)high_water, ps_per_inst,
+               newTime, previousTime);
+        fflush( stdout );
+    }
+#endif
+
     lastTime = newTime;
     lastIcount = icount;
+#if ICOUNT_DIAGNOSTICS
+    lastTimeWriterTid = currentTid;
+#endif
 
- //printf( "Qemu: icount_get_locked %li %li\n", timers_state.qemu_icount_bias, icount );
+    //printf( "Qemu: icount_get_locked %li %li\n", timers_state.qemu_icount_bias, icount );
 
-    //return qatomic_read_i64( &timers_state.qemu_icount_bias ) + icount_to_ns(icount );
-    return (int64_t)newTime;
+    return (int64_t)newTime ; // icount_to_ns(icount );
+    //return (int64_t)newTime;
 }
 
 int64_t icount_get_raw(void)
 {
-    int64_t icount;
-    unsigned start;
-
-    do {
-        start = seqlock_read_begin(&timers_state.vm_clock_seqlock);
-        icount = icount_get_raw_locked();
-    }
-    while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
-
+    /* icount_get_raw_locked() can account instructions on the current CPU. */
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    int64_t icount = icount_get_raw_locked();
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
     return icount;
 }
 
 /* Return the virtual CPU time, based on the instruction counter.  */
 int64_t icount_get_ns(void)
 {
-    int64_t time_ns;
-    unsigned start;
+    /* icount_get_ns_locked() advances shared conversion state; serialize it. */
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    int64_t time_ns = icount_get_ns_locked();
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
 
-    do {
-        start = seqlock_read_begin( &timers_state.vm_clock_seqlock );
-        time_ns = icount_get_ns_locked();
-        //printf("icount_get_ns %li\n", time_ns );
-    }
-    while( seqlock_read_retry( &timers_state.vm_clock_seqlock, start ) );
-
-        //printf("---------- %li %li\n", delta, time_ns-tLast ); fflush( stdout );
-
-    return time_ns; //icount;
+    return time_ns;
 }
 
 uint64_t icount_get_ps(void)
@@ -203,7 +298,7 @@ uint64_t icount_get_ps(void)
 
 int64_t icount_to_ns( int64_t icount )
 {
-    double newTime =  (icount * ps_per_inst)/1000;
+    double newTime =  (icount * icount_get_ps_per_inst())/1000;
     printf( "Qemu: icount_to_ns");
     return (int64_t)newTime;
 }
@@ -276,7 +371,7 @@ int64_t icount_round(int64_t count)
     //    psPerInst = m_arena->ps_per_inst;
     //    //printf( "Qemu: icount_round psPerInst == 0 %f\n", psPerInst ); fflush( stdout );
     //}
-    double icDoub = ((double)count*1000)/ps_per_inst; //m_arena->ps_per_inst;
+    double icDoub = ((double)count*1000)/icount_get_ps_per_inst();
     int64_t rCount = icDoub+1;
     //printf("Qemu icount_round. %f %li %li\n", m_arena->ps_per_inst, count, rCount  );
 
@@ -386,10 +481,10 @@ void icount_start_warp_timer(void)
     clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT );
     //printf( "Qemu: icount_start_warp_timer %li\n", clock ); fflush( stdout );
 
-    if( ps_per_inst != m_arena->ps_per_inst )
+    if( icount_get_ps_per_inst() != m_arena->ps_per_inst )
     {
         /// printf( "Qemu: icount_start_warp_timer psPerInst changed %f %f %li\n", ps_per_inst, m_arena->ps_per_inst, clock ); fflush( stdout );
-        ps_per_inst = m_arena->ps_per_inst;
+        icount_set_ps_per_inst(m_arena->ps_per_inst);
     }
     //else { printf( "Qemu: icount_start_warp_timer %li\n", clock ); fflush( stdout ); }
 

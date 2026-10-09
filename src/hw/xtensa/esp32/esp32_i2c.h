@@ -2,7 +2,7 @@
 #define ESP32_I2C_H
 
 #include "hw/sysbus.h"
-#include "hw/i2c/i2c.h"
+// #include "hw/i2c/i2c.h" // Native QEMU I2C bus is unused; traffic goes through SimulIDE's TWI bridge.
 #include "hw/registerfields.h"
 #include "qemu/fifo8.h"
 #include "qemu/timer.h"
@@ -21,7 +21,7 @@ typedef struct Esp32I2CState {
 
     MemoryRegion iomem;
     qemu_irq irq;
-    I2CBus *bus;
+    // I2CBus *bus; // Native QEMU I2C bus is unused.
 
     Fifo8 rx_fifo;
     Fifo8 tx_fifo;

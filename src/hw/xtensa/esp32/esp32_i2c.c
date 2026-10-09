@@ -22,7 +22,18 @@ static void esp32_i2c_do_transaction( void* opaque )
     uint32_t cmd = s->cmd_reg[s->lastCMD];
     s->lastOpcode = FIELD_EX32( cmd, I2C_CMD, OPCODE );
 
+    //printf("Qemu: I2C do_transaction idx=%u cmd=0x%08x opcode=%u bytesTx=%u txUsed=%u\n",
+    //       (unsigned)s->lastCMD, (unsigned)cmd, (unsigned)s->lastOpcode,
+    //       (unsigned)s->bytesTx, (unsigned)fifo8_num_used(&s->tx_fifo));
+    //fflush(stdout);
 //printf("Qemu: esp32_i2c_do_transaction %i\n", s->lastOpcode); fflush( stdout );
+
+    if( FIELD_EX32(cmd, I2C_CMD, DONE) )
+    {
+        error_report("esp32_i2c: refusing to execute completed command %u (0x%08x)",
+                     (unsigned)s->lastCMD, (unsigned)cmd);
+        return;
+    }
 
     uint64_t time = 0;
 
@@ -39,12 +50,26 @@ static void esp32_i2c_do_transaction( void* opaque )
         s->lastCMD++;
         cmd = s->cmd_reg[s->lastCMD];
         s->lastOpcode = FIELD_EX32( cmd, I2C_CMD, OPCODE );
+        //printf("Qemu: I2C RSTART next idx=%u cmd=0x%08x opcode=%u txUsed=%u\n",
+        //       (unsigned)s->lastCMD, (unsigned)cmd, (unsigned)s->lastOpcode,
+        //       (unsigned)fifo8_num_used(&s->tx_fifo));
+        //fflush(stdout);
         cmd |= 1<<16; // Mark as start
     } // Fall through
 
     case I2C_OPCODE_WRITE:
     {
         if( s->bytesTx == 0 ) s->bytesTx = cmd & 0xFF; //FIELD_EX32( cmd, I2C_CMD, BYTE_NUM );
+        //printf("Qemu: I2C WRITE idx=%u cmd=0x%08x bytesTx=%u txUsed=%u\n",
+        //       (unsigned)s->lastCMD, (unsigned)cmd, (unsigned)s->bytesTx,
+        //       (unsigned)fifo8_num_used(&s->tx_fifo));
+        //fflush(stdout);
+        if( fifo8_num_used(&s->tx_fifo) == 0 )
+        {
+            error_report("esp32_i2c: WRITE command %u has %u byte(s) remaining but TX FIFO is empty",
+                         (unsigned)s->lastCMD, (unsigned)s->bytesTx);
+            return;
+        }
         uint8_t data = fifo8_peek( &s->tx_fifo );
         //printf("Qemu: esp32_i2c CMD write %i %i\n", s->bytesTx, data ); fflush( stdout );
         writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, (cmd & ~0xFF) | data);
@@ -86,8 +111,8 @@ static void esp32_i2c_do_transaction( void* opaque )
     if( time )
     {
         time += getQemu_ns(); //qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL );
-        //printf("Qemu: i2c Event at %i %lu\n", s->number, time); fflush( stdout );
-        timer_mod( &s->event_timer, time ); // Time to end byte transaction
+        //printf("Qemu: Next i2c Event at %lu\n", time); fflush( stdout );
+        timer_mod_ns( &s->event_timer, time ); // Time to end byte transaction
     }
 }
 
@@ -98,7 +123,10 @@ static void esp32_i2c_event( void* opaque ) // Timer event
     uint8_t ackT = 0;
     uint8_t ackR = 0;
 
-    //printf("Qemu: esp32_i2c_event %i %lu\n", s->lastOpcode, getQemu_ps() ); fflush( stdout );
+    //printf("Qemu: I2C event opcode=%u idx=%u bytesTx=%u txUsed=%u time=%lu\n",
+    //       (unsigned)s->lastOpcode, (unsigned)s->lastCMD, (unsigned)s->bytesTx,
+    //       (unsigned)fifo8_num_used(&s->tx_fifo), getQemu_ns());
+    //fflush(stdout);
 
     /// uint64_t status = readReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_STATUS );
     /// TODO: get ACK from status
@@ -113,6 +141,10 @@ static void esp32_i2c_event( void* opaque ) // Timer event
     {
         fifo8_pop( &s->tx_fifo );
         s->bytesTx--;
+        //printf("Qemu: I2C WRITE complete idx=%u sent=0x%02x bytesTx=%u txUsed=%u\n",
+        //       (unsigned)s->lastCMD, (unsigned)sent, (unsigned)s->bytesTx,
+        //       (unsigned)fifo8_num_used(&s->tx_fifo));
+        //fflush(stdout);
 
         s->int_raw_reg &= ~(1<<6);            // Clear I2C_BYTE_TRANS
 
@@ -131,7 +163,7 @@ static void esp32_i2c_event( void* opaque ) // Timer event
         if( ackERR ){
             s->int_raw_reg |= 1<<10;          // Set ACK_ERR
 
-            printf("Qemu: esp32_i2c_event ackERR\n"); fflush( stdout );
+            //printf("Qemu: esp32_i2c_event ackERR\n"); fflush( stdout );
             //return;
         }
         else s->int_raw_reg &= ~(1<<10);      // Clear ACK_ERR
@@ -145,6 +177,11 @@ static void esp32_i2c_event( void* opaque ) // Timer event
     {
         s->int_raw_reg |= 1<<7;            // TRANS_COMPLETE
         s->sr_reg      &= ~(1<<4);         // Clear I2C_BUS_BUSY
+        s->cmd_reg[s->lastCMD] = FIELD_DP32(s->cmd_reg[s->lastCMD], I2C_CMD, DONE, 1);
+        //printf("Qemu: I2C STOP completes command sequence at idx=%u\n", (unsigned)s->lastCMD);
+        //fflush(stdout);
+        esp32_i2c_update_irq(s);
+        return;
     }break;
 
     case I2C_OPCODE_END:
@@ -157,11 +194,21 @@ static void esp32_i2c_event( void* opaque ) // Timer event
 
     if( s->lastOpcode == I2C_OPCODE_WRITE && s->bytesTx )
     {
-        ;
+        //printf("Qemu: I2C keep WRITE idx=%u bytesTx=%u txUsed=%u\n",
+        //       (unsigned)s->lastCMD, (unsigned)s->bytesTx,
+        //       (unsigned)fifo8_num_used(&s->tx_fifo));
+        //fflush(stdout);
     }
     else{
         s->cmd_reg[s->lastCMD] = FIELD_DP32(s->cmd_reg[s->lastCMD], I2C_CMD, DONE, 1);
         s->lastCMD++;
+        //if( s->lastCMD < ESP32_I2C_CMD_COUNT )
+        //    printf("Qemu: I2C advance to idx=%u nextCmd=0x%08x opcode=%u txUsed=%u\n",
+        //           (unsigned)s->lastCMD, (unsigned)s->cmd_reg[s->lastCMD],
+        //           (unsigned)FIELD_EX32(s->cmd_reg[s->lastCMD], I2C_CMD, OPCODE),
+        //           (unsigned)fifo8_num_used(&s->tx_fifo));
+        //else printf("Qemu: I2C advance beyond command array idx=%u\n", (unsigned)s->lastCMD);
+        //fflush(stdout);
     }
 
     esp32_i2c_do_transaction( s );
@@ -215,6 +262,8 @@ static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)
 {
     Esp32I2CState * s = Esp32_I2C(opaque);
 
+    //printf("Qemu: esp32_i2c_read %lu\n", addr );
+
     switch(addr) {
     case A_I2C_LOW_PERIOD:   return s->low_period_reg;
     case A_I2C_CTR:          return s->ctr_reg;
@@ -247,7 +296,7 @@ static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)
 static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
     Esp32I2CState * s = Esp32_I2C(opaque);
-
+    //printf("Qemu: esp32_i2c_write %lu\n", addr );
     switch(addr) {
     case A_I2C_LOW_PERIOD:   s->low_period_reg   = value; esp32_i2c_updt_frequency( s ); break;
     case A_I2C_CTR:          esp32_i2c_write_CTR( s, value ); break;
@@ -261,13 +310,20 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
         if( fifo8_num_free(&s->tx_fifo) == 0) error_report("esp32_i2c: write to I2C TX FIFO while it is full");
         else {
             fifo8_push(&s->tx_fifo, value);
-            //printf("fifo8_push %lu\n", value);
+            //printf("Qemu: I2C TX push data=0x%02x txUsed=%u\n",
+            //       (unsigned)(uint8_t)value, (unsigned)fifo8_num_used(&s->tx_fifo));
+            //fflush(stdout);
         }
         break;
     case A_I2C_INT_CLR: s->int_raw_reg &= ~value; esp32_i2c_update_irq(s); break;
     case A_I2C_INT_ENA: s->int_ena_reg  =  value; esp32_i2c_update_irq(s); break;
     case A_I2C_CMD ... (A_I2C_CMD + ESP32_I2C_CMD_COUNT * 4):
         s->cmd_reg[(addr - A_I2C_CMD) / 4] = value;
+        //printf("Qemu: I2C CMD write idx=%u cmd=0x%08x opcode=%u bytes=%u\n",
+        //       (unsigned)((addr - A_I2C_CMD) / 4), (unsigned)value,
+        //       (unsigned)FIELD_EX32(value, I2C_CMD, OPCODE),
+        //       (unsigned)FIELD_EX32(value, I2C_CMD, BYTE_NUM));
+        //fflush(stdout);
         break;
     case A_I2C_SDA_HOLD:     s->sda_hold_reg     = value; break;
     case A_I2C_SDA_SAMPLE:   s->sda_sample_reg   = value; break;
@@ -391,7 +447,7 @@ static void esp32_i2c_init(Object * obj)
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
 
-    s->bus = i2c_init_bus(DEVICE(s), "i2c");
+    // s->bus = i2c_init_bus(DEVICE(s), "i2c"); // Native QEMU I2C bus is unused.
 
     fifo8_create( &s->tx_fifo, ESP32_I2C_FIFO_LENGTH );
     fifo8_create( &s->rx_fifo, ESP32_I2C_FIFO_LENGTH );
