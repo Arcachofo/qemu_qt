@@ -26,6 +26,8 @@ typedef struct qemuArena{
     uint64_t running;
     int64_t  loop_timeout_ns;
     double   ps_per_inst;
+    uint64_t i2cRxData;  // Last byte received by the SimulIDE ESP32 TWI bridge
+    uint64_t i2cRxReady; // Set after i2cRxData is published
 } qemuArena_t;
 
 enum esp32Actions{

@@ -8,6 +8,8 @@
 #include "system/simuliface.h"
 #include "hw/xtensa/esp32/esp32.h"
 
+#define ESP32_I2C_READ_RETRIES 16
+
 
 static void esp32_i2c_update_irq(Esp32I2CState * s)
 {
@@ -79,17 +81,26 @@ static void esp32_i2c_do_transaction( void* opaque )
 
     case I2C_OPCODE_READ:
     {
-        //writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, cmd );
-        /// size_t length = FIELD_EX32( cmd, I2C_CMD, BYTE_NUM );
+        if( s->bytesRx == 0 )
+        {
+            s->bytesRx = FIELD_EX32( cmd, I2C_CMD, BYTE_NUM );
+            if( s->bytesRx == 0 )
+            {
+                s->cmd_reg[s->lastCMD] = FIELD_DP32(s->cmd_reg[s->lastCMD], I2C_CMD, DONE, 1);
+                s->lastCMD++;
+                esp32_i2c_do_transaction( s );
+                return;
+            }
+        }
 
-        /// for( size_t nbytes=0; nbytes<length; ++nbytes)
-        /// {
-        ///     if( fifo8_num_free( &s->rx_fifo ) == 0 ) error_report("esp32_i2c: RX FIFO overflow");
-        ///     else {
-        ///         /// uint8_t data = i2c_recv( s->bus );
-        ///         /// fifo8_push(&s->rx_fifo, data);
-        ///     }
-        /// }
+        // Clear the previous completion before asking the pin-level bridge
+        // to clock one byte.  The bridge sets this flag when its byte callback
+        // fires; the virtual timer below then transfers that byte into RXFIFO.
+        m_arena->i2cRxReady = 0;
+        s->rxWaitCount = 0;
+        writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, cmd );
+        s->int_raw_reg |= 1<<6;          // I2C_BYTE_TRANS
+        time = (19*s->period_ns)/2;
     }break;
 
     case I2C_OPCODE_STOP:
@@ -171,6 +182,31 @@ static void esp32_i2c_event( void* opaque ) // Timer event
 
     case I2C_OPCODE_READ:
     {
+        if( !m_arena->i2cRxReady )
+        {
+            if( s->rxWaitCount++ < ESP32_I2C_READ_RETRIES )
+            {
+                uint64_t retry_ns = s->period_ns ? s->period_ns : 1;
+                timer_mod_ns( &s->event_timer, getQemu_ns() + retry_ns );
+                return;
+            }
+
+            error_report("esp32_i2c: timed out waiting for SimulIDE READ byte");
+            // Keep the controller progressing after a bridge timeout, using
+            // the bus-idle value so firmware sees a deterministic failed read.
+            if( fifo8_num_free( &s->rx_fifo ) ) fifo8_push( &s->rx_fifo, 0xff );
+        }
+        else
+        {
+            uint8_t data = m_arena->i2cRxData;
+            m_arena->i2cRxReady = 0;
+            if( fifo8_num_free( &s->rx_fifo ) ) fifo8_push( &s->rx_fifo, data );
+            else error_report("esp32_i2c: RX FIFO overflow");
+        }
+
+        s->int_raw_reg &= ~(1<<6);       // Clear I2C_BYTE_TRANS
+        s->bytesRx--;
+        s->rxWaitCount = 0;
     }break;
 
     case I2C_OPCODE_STOP:
@@ -192,7 +228,8 @@ static void esp32_i2c_event( void* opaque ) // Timer event
     }
 
 
-    if( s->lastOpcode == I2C_OPCODE_WRITE && s->bytesTx )
+    if( (s->lastOpcode == I2C_OPCODE_WRITE && s->bytesTx)
+     || (s->lastOpcode == I2C_OPCODE_READ  && s->bytesRx) )
     {
         //printf("Qemu: I2C keep WRITE idx=%u bytesTx=%u txUsed=%u\n",
         //       (unsigned)s->lastCMD, (unsigned)s->bytesTx,
@@ -414,6 +451,9 @@ static void esp32_i2c_reset(DeviceState * dev)
     fifo8_reset(&s->tx_fifo);
     s->period_ns = 0;
     s->trans_ongoing = false;
+    s->bytesTx = 0;
+    s->bytesRx = 0;
+    s->rxWaitCount = 0;
     s->ctr_reg = 0;
     s->timeout_reg = 0;
     s->int_ena_reg = 0;
