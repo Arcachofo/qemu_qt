@@ -44,37 +44,20 @@
 #define R_CRCPR_RESET   0x0007
 #define R_I2SPR_RESET   0x0002
 
-#define R_CR1_DFF      (1 << 11)
-#define R_CR1_LSBFIRST (1 <<  7)
-#define R_CR1_SPE      (1 <<  6)
-
-#define R_SR_MASK       0x01FF
-#define R_SR_OVR       (1 << 6)
-#define R_SR_TXE       (1 << 1)
-#define R_SR_RXNE      (1 << 0)
-
-enum stm32_spi_action_t {
-    STM32_SPI_CR1=1,
-    STM32_SPI_CR2,
-    STM32_SPI_READ,
-    STM32_SPI_WRITE
-};
-
 typedef struct Stm32Spi {
     SysBusDevice busdev;
     MemoryRegion iomem;
     qemu_irq irq;
 
     uint8_t number;
-
-    //SSIBus *spi;
-
     stm32_periph_t periph;
-
-    int32_t rx;
-    int rx_full;
     uint16_t regs[9];
 } Stm32Spi;
+
+static hwaddr stm32_spi_reg_addr( Stm32Spi *s, hwaddr offset )
+{
+    return (s->iomem.addr & 0x000FFFFF) + offset;
+}
 
 static void stm32_spi_write_CR1( Stm32Spi *s, uint16_t newCR1 )
 {
@@ -99,12 +82,7 @@ static void stm32_spi_write_CR1( Stm32Spi *s, uint16_t newCR1 )
     // Bit 14 BIDIOE:   Output enable in bidirectional mode
     // Bit 15 BIDIMODE: Bidirectional data mode enable
 
-    /// if( !m_arena->running ) return;   // check if simulation is still running
-    /// m_arena->simuAction = SIM_SPI;
-    /// m_arena->data8  = STM32_SPI_CR1;
-    /// m_arena->data16 = s->number;          // Spi number
-    /// m_arena->data32 = newCR1;
-    /// doAction();
+    writeReg( stm32_spi_reg_addr( s, CR1_OFFSET ), newCR1 );
 }
 
 static void stm32_spi_write_CR2( Stm32Spi *s, uint8_t newCR2 )
@@ -120,32 +98,12 @@ static void stm32_spi_write_CR2( Stm32Spi *s, uint8_t newCR2 )
     // Bit 6 RXNEIE:  RX buffer not empty interrupt enable
     // Bit 7 TXEIE:   Tx buffer empty interrupt enable
 
-    /// if( !m_arena->running ) return;   // check if simulation is still running
-    /// m_arena->simuAction = SIM_SPI;
-    /// m_arena->data8  = STM32_SPI_CR2;
-    /// m_arena->data16 = s->number;          // Spi number
-    /// m_arena->data32 = newCR2;
-    /// doAction();
+    writeReg( stm32_spi_reg_addr( s, CR2_OFFSET ), newCR2 );
 }
 
 static void stm32_spi_write_DR( Stm32Spi *s, uint8_t newDR )
 {
-    s->regs[SR_OFFSET/4] &= ~R_SR_TXE;
-    if (s->regs[SR_OFFSET/4] & R_SR_RXNE) s->regs[SR_OFFSET/4] |= R_SR_OVR;
-
-    //if (s->regs[CR1_OFFSET/4] & R_CR1_LSBFIRST) ; s->regs[DR_OFFSET/4] = bitswap(ssi_transfer(s->spi, bitswap(data)));
-    //else                                        ; s->regs[DR_OFFSET/4] = ssi_transfer(s->spi, data);
-
-    /// SEND DATA
-
-    s->regs[SR_OFFSET/4] |= R_SR_RXNE | R_SR_TXE;
-
-    /// if( !m_arena->running ) return;   // check if simulation is still running
-    /// m_arena->simuAction = SIM_SPI;
-    /// m_arena->data8  = STM32_SPI_WRITE;
-    /// m_arena->data16 = s->number;          // Spi number
-    /// m_arena->data32 = newDR;
-    /// doAction();
+    writeReg( stm32_spi_reg_addr( s, DR_OFFSET ), newDR );
 }
 
 static void stm32_spi_write_I2SCFGR( Stm32Spi *s, uint8_t newI2SCFGR )
@@ -164,22 +122,11 @@ static uint64_t stm32_spi_read( void *arg, hwaddr offset, unsigned size )
 {
     Stm32Spi *s = arg;
     if( offset > 0x20 ) return 0;
+
+    if( offset == SR_OFFSET || offset == DR_OFFSET )
+        return readReg( stm32_spi_reg_addr( s, offset ) );
+
     uint16_t r = s->regs[offset/4];
-
-    switch (offset) {
-    case DR_OFFSET:
-        s->regs[SR_OFFSET/4] &= ~R_SR_RXNE;
-
-        /// if( !m_arena->running ) break;   // check if simulation is still running
-        /// m_arena->simuAction = SIM_SPI;
-        /// m_arena->data8  = STM32_SPI_READ;
-        /// m_arena->data16 = s->number;          // Spi number
-        /// doAction();
-
-        /// r = m_arena->data16;
-        break;
-    }
-
     return r;
 }
 
@@ -230,7 +177,10 @@ static void stm32_spi_reset(DeviceState *dev)
 {
     struct Stm32Spi *s = STM32_SPI(dev);
 
+    memset( s->regs, 0, sizeof(s->regs) );
     s->regs[SR_OFFSET/4] = R_SR_RESET;
+    s->regs[CRCPR_OFFSET/4] = R_CRCPR_RESET;
+    s->regs[I2SPR_OFFSET/4] = R_I2SPR_RESET;
     switch (s->periph) {
     case 0: break;
     case 1: break;

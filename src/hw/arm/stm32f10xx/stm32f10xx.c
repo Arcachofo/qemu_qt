@@ -127,7 +127,7 @@ void setInterrupt(void)
         }
     }
     else printf("Qemu: Interrupt Not found %lu\n", irqNumber );
-    fflush( stdout );
+    //fflush( stdout );
 }
 
 //static uint64_t stm32_ioMem_read( void *arg, hwaddr offset, unsigned size )
@@ -634,6 +634,18 @@ static void stm32f10xx_soc_realize( DeviceState *dev_soc, Error **errp )
         return;
 
     stm32_init_periph( spi1, STM32_SPI2, 0x40003800, qdev_get_gpio_in(armv7m, STM32_SPI2_IRQ) );
+
+    if( mcu->model.spiN > 2 )
+    {
+        DeviceState *spi2 = qdev_new(TYPE_STM32_SPI);
+        mcu->spi[2] = spi2;
+        qdev_prop_set_int32(spi2, "periph", STM32_SPI3);
+        object_property_add_child(stm32_container, "spi[3]", OBJECT(spi2));
+        if( !sysbus_realize(SYS_BUS_DEVICE(spi2), errp) )
+            return;
+
+        stm32_init_periph( spi2, STM32_SPI3, 0x40003C00, NULL );
+    }
 
     // DWT
     ARMv7MState *sc = ARMV7M(armv7m);
