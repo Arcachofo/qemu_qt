@@ -16,6 +16,10 @@ QMAKE_CFLAGS += -Wno-sign-compare
 
 QMAKE_CFLAGS += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
 
+contains(CONFIG, esp32_spi_debug) {
+    DEFINES += ESP32_SPI_DEBUG
+}
+
 INCLUDEPATH += \
     $$PWD/../../src/build/subprojects/dtc/libfdt \
     $$PWD/../../src/subprojects/dtc/libfdt \

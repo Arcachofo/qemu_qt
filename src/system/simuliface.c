@@ -75,6 +75,8 @@ void simuSpinWait( const char* where )
 // ------------------------------------------------
 
 uint64_t m_lastQemuTime;
+static int m_lastQemuTimeWriterTid;
+static int m_lastQemuTimeWriter;
 static uint64_t m_lastSimuEventWallNs;
 static uint64_t m_lastSimuEventVirtualNs;
 static int64_t m_lastSimuEventRawIcount;
@@ -115,12 +117,35 @@ static uint64_t wallclock_ns( void )
 uint64_t readReg( uint64_t addr )
 {
     //printf("Qemu: readReg\n"); fflush( stdout );
+#ifdef ESP32_SPI_DEBUG
+    uint64_t spi_addr = addr & 0x000FFFFF;
+    bool spi_trace = spi_addr == 0x00064080 || spi_addr == 0x00065080;
+    if( spi_trace )
+    {
+        printf("QEMU SPI readReg: begin addr=0x%05llx time=%llu ps simuTime=%llu simuAction=%llu qemuAction=%llu\n",
+               (unsigned long long)spi_addr,
+               (unsigned long long)icount_get_ps(),
+               (unsigned long long)m_arena->simuTime,
+               (unsigned long long)m_arena->simuAction,
+               (unsigned long long)m_arena->qemuAction);
+        fflush( stdout );
+    }
+#endif
     waitForSynch();
     m_arena->regAddr    = addr;
     //m_arena->regData    = 0;
     m_arena->qemuAction = 0;
     m_arena->simuAction = SIM_READ;
     m_arena->simuTime = icount_get_ps();
+#ifdef ESP32_SPI_DEBUG
+    if( spi_trace )
+    {
+        printf("QEMU SPI readReg: request addr=0x%05llx time=%llu ps\n",
+               (unsigned long long)spi_addr,
+               (unsigned long long)m_arena->simuTime);
+        fflush( stdout );
+    }
+#endif
 
     simuSpinBegin();
     while( !m_arena->qemuAction )  // Wait for SimulIDE to execute Read
@@ -130,6 +155,17 @@ uint64_t readReg( uint64_t addr )
         printf("Qemu: readReg m_arena->qemuAction != SIM_READ\n"); fflush( stdout );
         return 0;
     }
+
+#ifdef ESP32_SPI_DEBUG
+    if( spi_trace )
+    {
+        printf("QEMU SPI readReg: response addr=0x%05llx data=0x%02llx time=%llu ps\n",
+               (unsigned long long)spi_addr,
+               (unsigned long long)m_arena->regData,
+               (unsigned long long)m_arena->simuTime);
+        fflush( stdout );
+    }
+#endif
 
     if( m_arena->irqNumber ) setInterrupt();
 
@@ -162,8 +198,8 @@ void updtCpuFreqHz( uint32_t clock_Hz )
     period_ps = 1000*period_ns;
     m_arena->loop_timeout_ns = ps_instr/10;
 
-    printf("Qemu: Timer period: %lu ns loop period: %li ns\n", period_ns, m_arena->loop_timeout_ns );
-    printf("Qemu: CPU freq: %f MHz at %lu\n", clock_MHz, qemuTime );
+    //printf("Qemu: Timer period: %lu ns loop period: %li ns\n", period_ns, m_arena->loop_timeout_ns );
+    //printf("Qemu: CPU freq: %f MHz at %lu\n", clock_MHz, qemuTime );
 }
 
 uint64_t getQemu_ps(void)
@@ -182,8 +218,19 @@ void waitForSynch(void)
 {
     //printf("Qemu: wait for Action at time %lu\n",  m_lastQemuTime ); fflush( stdout );
 
+    uint64_t previous = m_lastQemuTime;
     uint64_t now = icount_get_ns();
     m_lastQemuTime = now;
+    qatomic_set(&m_lastQemuTimeWriterTid, qemu_get_thread_id());
+    qatomic_set(&m_lastQemuTimeWriter, 1); // waitForSynch
+    if( now < previous )
+    {
+        printf("QEMU SYNC watermark regressed in waitForSynch: thread=%d old=%llu now=%llu raw_icount=%lld ps_per_inst=%.3f\n",
+               qemu_get_thread_id(), (unsigned long long)previous,
+               (unsigned long long)now, (long long)icount_get_raw(),
+               icount_get_ps_per_inst());
+        fflush( stdout );
+    }
     if( now == 0 ) return;
 
     simuSpinBegin();
@@ -197,56 +244,48 @@ static void simu_event( void* opaque )
 {
     if( !m_arena->running ) return;
 
-    //uint64_t wall_ns = wallclock_ns();
-    //if( m_lastSimuEventWallNs )
-    //{
-    //    uint64_t delta_ns = wall_ns-m_lastSimuEventWallNs;
-    //    if( !m_simuEventReportWallNs ) m_simuEventReportWallNs = wall_ns;
-
-    //    m_simuEventCount++;
-    //    m_simuEventDeltaSumNs += delta_ns;
-    //    if( !m_simuEventDeltaMinNs || delta_ns < m_simuEventDeltaMinNs )
-    //        m_simuEventDeltaMinNs = delta_ns;
-    //    if( delta_ns > m_simuEventDeltaMaxNs )
-    //        m_simuEventDeltaMaxNs = delta_ns;
-    //}
-    //m_lastSimuEventWallNs = wall_ns;
-
     uint64_t now_ns = icount_get_ns();
-    //int64_t raw_icount = icount_get_raw();
-    //if( m_lastSimuEventRawIcount )
-    //{
-    //    uint64_t delta = (uint64_t)(raw_icount-m_lastSimuEventRawIcount);
-    //    m_simuEventRawDeltaSum += delta;
-    //    if( !m_simuEventRawDeltaMin || delta < m_simuEventRawDeltaMin )
-    //        m_simuEventRawDeltaMin = delta;
-    //    if( delta > m_simuEventRawDeltaMax )
-    //        m_simuEventRawDeltaMax = delta;
-    //}
-    //m_lastSimuEventRawIcount = raw_icount;
-    //if( m_lastSimuEventVirtualNs )
-    //{
-    //    uint64_t delta_ns = now_ns-m_lastSimuEventVirtualNs;
-    //    m_simuEventVirtualDeltaSumNs += delta_ns;
-    //    if( !m_simuEventVirtualDeltaMinNs || delta_ns < m_simuEventVirtualDeltaMinNs )
-    //        m_simuEventVirtualDeltaMinNs = delta_ns;
-    //    if( delta_ns > m_simuEventVirtualDeltaMaxNs )
-    //        m_simuEventVirtualDeltaMaxNs = delta_ns;
-    //}
-    //m_lastSimuEventVirtualNs = now_ns;
-    //uint64_t wait_ns = 0;
+    uint64_t last_before = m_lastQemuTime;
 
     //printf("Qemu: simu_event at %lu\n", now_ns ); fflush( stdout );
 
-    if( now_ns > m_lastQemuTime )
+    if( now_ns > last_before )
     {
-        uint64_t wait_start_ns = wallclock_ns();
+        //uint64_t wait_start_ns = wallclock_ns();
         waitForSynch();
         //wait_ns = wallclock_ns()-wait_start_ns;
+        uint64_t after_wait_ns = icount_get_ns();
+        uint64_t after_wait_watermark = m_lastQemuTime;
+        if( after_wait_ns != now_ns || after_wait_watermark != now_ns )
+        {
+            printf("QEMU SYNC event changed during wait: thread=%d event_ns=%llu after_wait_ns=%llu watermark=%llu raw_icount=%lld ps_per_inst=%.3f\n",
+                   qemu_get_thread_id(), (unsigned long long)now_ns,
+                   (unsigned long long)after_wait_ns,
+                   (unsigned long long)after_wait_watermark,
+                   (long long)icount_get_raw(), icount_get_ps_per_inst());
+            fflush( stdout );
+        }
         m_arena->simuAction = SIM_EVENT;
         m_arena->simuTime = now_ns*1000;
 
         m_lastQemuTime = now_ns;
+        qatomic_set(&m_lastQemuTimeWriterTid, qemu_get_thread_id());
+        qatomic_set(&m_lastQemuTimeWriter, 2); // simu_event
+    }
+    else if( now_ns < last_before )   // Time regression
+    {
+        int writer_tid = qatomic_read(&m_lastQemuTimeWriterTid);
+        int writer = qatomic_read(&m_lastQemuTimeWriter);
+        printf("Qemu: simu_event time error thread=%d now=%llu lastQemuTime=%llu writer=%s/%d raw_icount=%lld ps_per_inst=%.3f simuTime=%llu simuAction=%llu qemuAction=%llu\n",
+               qemu_get_thread_id(), (unsigned long long)now_ns,
+               (unsigned long long)last_before,
+               writer == 1 ? "waitForSynch" : writer == 2 ? "simu_event" : "init",
+               writer_tid, (long long)icount_get_raw(),
+               icount_get_ps_per_inst(),
+               (unsigned long long)m_arena->simuTime,
+               (unsigned long long)m_arena->simuAction,
+               (unsigned long long)m_arena->qemuAction);
+        fflush( stdout );
     }
     else if( m_arena->irqNumber ) setInterrupt();
 
@@ -254,63 +293,6 @@ static void simu_event( void* opaque )
 
     timer_reload_ns( qtimer, now_ns+period_ns );
     //timer_mod_ns( qtimer, now_ns+period_ns );
-
-    //uint64_t duration_ns = wallclock_ns()-wall_ns;
-    //m_simuEventWaitSumNs += wait_ns;
-    //if( !m_simuEventWaitMinNs || wait_ns < m_simuEventWaitMinNs )
-    //    m_simuEventWaitMinNs = wait_ns;
-    //if( wait_ns > m_simuEventWaitMaxNs )
-    //    m_simuEventWaitMaxNs = wait_ns;
-    //m_simuEventDurationSumNs += duration_ns;
-    //if( !m_simuEventDurationMinNs || duration_ns < m_simuEventDurationMinNs )
-    //    m_simuEventDurationMinNs = duration_ns;
-    //if( duration_ns > m_simuEventDurationMaxNs )
-    //    m_simuEventDurationMaxNs = duration_ns;
-
-    //if( m_simuEventReportWallNs && wallclock_ns()-m_simuEventReportWallNs >= 1000000000ULL
-    // && m_simuEventCount )
-    //{
-    //    printf( "Qemu: simu_event stats: %llu events, wall interval avg/min/max %llu/%llu/%llu ns, "
-    //            "virtual interval avg/min/max %llu/%llu/%llu ns, "
-    //            "raw icount delta avg/min/max %llu/%llu/%llu, ps_per_inst %.3f, "
-    //            "wait avg/min/max %llu/%llu/%llu ns, duration avg/min/max %llu/%llu/%llu ns\n",
-    //            (unsigned long long)m_simuEventCount,
-    //            (unsigned long long)(m_simuEventDeltaSumNs/m_simuEventCount),
-    //            (unsigned long long)m_simuEventDeltaMinNs,
-    //            (unsigned long long)m_simuEventDeltaMaxNs,
-    //            (unsigned long long)(m_simuEventVirtualDeltaSumNs/m_simuEventCount),
-    //            (unsigned long long)m_simuEventVirtualDeltaMinNs,
-    //            (unsigned long long)m_simuEventVirtualDeltaMaxNs,
-    //            (unsigned long long)(m_simuEventRawDeltaSum/m_simuEventCount),
-    //            (unsigned long long)m_simuEventRawDeltaMin,
-    //            (unsigned long long)m_simuEventRawDeltaMax,
-    //            icount_get_ps_per_inst(),
-    //            (unsigned long long)(m_simuEventWaitSumNs/m_simuEventCount),
-    //            (unsigned long long)m_simuEventWaitMinNs,
-    //            (unsigned long long)m_simuEventWaitMaxNs,
-    //            (unsigned long long)(m_simuEventDurationSumNs/m_simuEventCount),
-    //            (unsigned long long)m_simuEventDurationMinNs,
-    //            (unsigned long long)m_simuEventDurationMaxNs );
-    //    fflush( stdout );
-
-    //    m_simuEventReportWallNs = wallclock_ns();
-    //    m_simuEventCount = 0;
-    //    m_simuEventDeltaSumNs = 0;
-    //    m_simuEventDeltaMinNs = 0;
-    //    m_simuEventDeltaMaxNs = 0;
-    //    m_simuEventVirtualDeltaSumNs = 0;
-    //    m_simuEventVirtualDeltaMinNs = 0;
-    //    m_simuEventVirtualDeltaMaxNs = 0;
-    //    m_simuEventRawDeltaSum = 0;
-    //    m_simuEventRawDeltaMin = 0;
-    //    m_simuEventRawDeltaMax = 0;
-    //    m_simuEventWaitSumNs = 0;
-    //    m_simuEventWaitMinNs = 0;
-    //    m_simuEventWaitMaxNs = 0;
-    //    m_simuEventDurationSumNs = 0;
-    //    m_simuEventDurationMinNs = 0;
-    //    m_simuEventDurationMaxNs = 0;
-    //}
 }
 
 int simuMain( int argc, char** argv )

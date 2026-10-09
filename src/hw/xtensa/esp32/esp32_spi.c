@@ -48,18 +48,30 @@ static void esp32_spi_event( void* opaque ) // Timer event
 {
     Esp32SpiState *s = ESP32_SPI(opaque);
 
-    s->dataBytes--;
-    //if( s->dataBytes ) m_arena->regData = s->data_reg[s->bytesDone+1];
-    //else               m_arena->regData = -1;
+#ifdef ESP32_SPI_DEBUG
+    printf("QEMU SPI%d byte event: index=%d remaining=%d time=%llu ns\n",
+           s->number, s->bytesDone, s->dataBytes,
+           (unsigned long long)getQemu_ns());
+    fflush(stdout);
+#endif
 
-    // Reading gets timed out in some cases, by now just write
-    //s->data_reg[s->bytesDone] = readReg( (s->iomem.addr & 0x000FFFFF)+0x80 ); //SPI Data buffer
+    uint8_t rx_byte = readReg( (s->iomem.addr & 0x000FFFFF)+0x80 );
+#ifdef ESP32_SPI_DEBUG
+    printf("QEMU SPI%d byte event: RX[%d]=0x%02x\n",
+           s->number, s->bytesDone, rx_byte);
+    fflush(stdout);
+#endif
+    if( s->bytesDone < s->dataRxBytes )
+        ((uint8_t*)s->data_reg)[s->bytesDone] = rx_byte;
+
+    s->dataBytes--;
     s->bytesDone++;
 
-    int bits = 8*2;
+    int bits = 8;
     if( s->dataBytes )
     {
-        writeReg( (s->iomem.addr & 0x000FFFFF)+0x80, s->data_reg[s->bytesDone] );
+        writeReg( (s->iomem.addr & 0x000FFFFF)+0x80,
+                  ((uint8_t*)s->data_reg)[s->bytesDone] );
         timer_mod_ns( &s->event_timer, getQemu_ns()+s->period*bits);
     }
     else               s->do_command = 0;
@@ -71,17 +83,24 @@ static void write_clk_reg( Esp32SpiState* s, uint64_t value )
 {
     uint32_t CLKDIV_PRE = (value & 0x7FFC0000) >> 18; // bits 18 to 30
     uint32_t CLKCNT_N   = (value & 0x0003F000) >> 12; // bits 12 to 17
-    uint32_t period_ns = CLKDIV_PRE + CLKCNT_N;
-    if( period_ns == 0 ) return;
-
     uint32_t apb_freq = esp32_soc_get_apb_freq();
-    period_ns = period_ns*1e9/apb_freq;
-    //if( period_ns < 500 ) period_ns = 500;
+    if( apb_freq == 0 ) return;
 
-    if( s->period == period_ns ) return;
-    s->period = period_ns;
-    //printf("write_clk_reg %i %i %i %i\n", CLKDIV_PRE, CLKCNT_N, apb_freq, period_ns);
-    writeReg( (s->iomem.addr & 0x000FFFFF)+0x18, period_ns*1000 );
+    uint64_t apb_cycles = (uint64_t)(CLKDIV_PRE + 1) * (CLKCNT_N + 1);
+    uint64_t period_ps = (apb_cycles * 1000000000000ULL + apb_freq / 2) / apb_freq;
+
+    if( s->period_ps == period_ps ) return;
+    s->period_ps = period_ps;
+    s->period = (period_ps + 999) / 1000;
+#ifdef ESP32_SPI_DEBUG
+    printf("QEMU SPI%d clock: pre=%u n=%u APB=%u Hz period=%llu ps\n",
+           s->number, CLKDIV_PRE, CLKCNT_N, apb_freq,
+           (unsigned long long)period_ps);
+    fflush(stdout);
+#endif
+    //printf("write_clk_reg %i %i %i %llu\n", CLKDIV_PRE, CLKCNT_N, apb_freq,
+    //       (unsigned long long)period_ps);
+    writeReg( (s->iomem.addr & 0x000FFFFF)+0x18, period_ps );
 }
 
 static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
@@ -160,10 +179,10 @@ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int
 
     for( int i=0; i<bytes; ++i ) {
         uint8_t byte = 0;
-        if( byte < tx_bytes) memcpy( &byte, c_buf + i, 1 );
+        if( i < tx_bytes) memcpy( &byte, c_buf + i, 1 );
 
         uint32_t res = ssi_transfer( s->spi, byte );
-        if( byte < rx_bytes ) memcpy( c_buf + i, &res, 1 );
+        if( i < rx_bytes ) memcpy( c_buf + i, &res, 1 );
     }
 }
 
@@ -200,7 +219,6 @@ static void maybe_encrypt_data(Esp32SpiState *s)
 
 static void esp32_spi_do_command( Esp32SpiState* s, uint32_t cmd_reg )
 {
-    if( (cmd_reg & (1<<18)) == 0 ) return;
     s->do_command = 1<<18;
 
     Esp32SpiTransaction t = {
@@ -304,13 +322,21 @@ static void esp32_spi_do_command( Esp32SpiState* s, uint32_t cmd_reg )
     if( s->number < 2 ) esp32_spi_transaction( s, &t );
     else{
         s->dataBytes = MAX( t.data_tx_bytes, t.data_rx_bytes );
+        s->dataRxBytes = t.data_rx_bytes;
         if( s->dataBytes == 0 ) return;
+
+#ifdef ESP32_SPI_DEBUG
+        printf("QEMU SPI%d command: cmd=0x%08x tx=%d rx=%d period=%u ns\n",
+               s->number, cmd_reg, t.data_tx_bytes, t.data_rx_bytes, s->period);
+        fflush(stdout);
+#endif
 
         //printf("\nesp32_spi_cmd %i %i %i\n", s->number, s->bytesDone, s->dataBytes ); fflush( stdout );
 
         s->bytesDone = 0;
-        writeReg( (s->iomem.addr & 0x000FFFFF)+0x80, s->data_reg[0] );
-        int bits = 8*2;
+        writeReg( (s->iomem.addr & 0x000FFFFF)+0x80,
+                  ((uint8_t*)s->data_reg)[0] );
+        int bits = 8;
         timer_mod_ns( &s->event_timer, getQemu_ns()+s->period*bits);
     }
 }
@@ -331,6 +357,10 @@ static void esp32_spi_reset(DeviceState *dev)
     s->user2_reg = FIELD_DP32(s->user2_reg, SPI_USER2, COMMAND_VALUE, 0);
     s->status_reg = 0;
     s->do_command = 0;
+    s->period = 0;
+    s->period_ps = 0;
+    s->dataBytes = 0;
+    s->dataRxBytes = 0;
 }
 
 static void esp32_spi_realize(DeviceState *dev, Error **errp)

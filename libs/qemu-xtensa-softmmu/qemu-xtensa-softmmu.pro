@@ -19,6 +19,10 @@ QMAKE_CFLAGS += -DCONFIG_TARGET=\\\"xtensa-softmmu-config-target.h\\\" -DCONFIG_
 DEFINES += \
     COMPILING_PER_TARGET
 
+contains(CONFIG, esp32_spi_debug) {
+    DEFINES += ESP32_SPI_DEBUG
+}
+
 INCLUDEPATH += \
     $$PWD/../../src/build \
     $$PWD/../../src/build/.. \

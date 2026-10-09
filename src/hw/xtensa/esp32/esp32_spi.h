@@ -23,8 +23,10 @@ typedef struct Esp32SpiState {
     QEMUTimer event_timer;
 
     uint32_t period;
+    uint64_t period_ps;
     int bytesDone;
     int dataBytes;
+    int dataRxBytes;
     int number;
 
     uint32_t do_command;
@@ -99,5 +101,3 @@ REG32(SPI_EXT0, 0xF0)
 REG32(SPI_EXT1, 0xF4)
 REG32(SPI_EXT2, 0xF8)
 REG32(SPI_EXT3, 0xFC)
-
-
