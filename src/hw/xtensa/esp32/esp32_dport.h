@@ -18,6 +18,7 @@ typedef struct Esp32CacheState Esp32CacheState;
 #define ESP32_CACHE_MMU_INVALID_VAL     0x100
 #define ESP32_CACHE_MMU_ENTRY_CHANGED   0x200     /* not a hardware flag; used here to check if the page data needs to be updated */
 #define ESP32_CACHE_MAX_PHYS_PAGES      0x100
+#define ESP32_DPORT_WIFI_CLK_EN_RESET   0xfffce030
 
 typedef enum Esp32CacheRegionType {
     ESP32_DCACHE_FLASH,
@@ -72,6 +73,8 @@ typedef struct Esp32DportState {
     bool appcpu_clkgate_state;
     uint32_t appcpu_boot_addr;
     uint32_t cpuperiod_sel;
+    uint32_t wifi_clk_en_reg;
+    uint32_t core_rst_en_reg;
     uint32_t cache_ill_trap_en_reg;
     uint32_t slave_spi_config_reg;
 
@@ -127,6 +130,9 @@ REG32(DPORT_SLAVE_SPI_CONFIG, 0xC8)
     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE, 8, 1)
     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_DECRYPT_ENABLE, 12, 1)
 
+REG32(DPORT_WIFI_CLK_EN, 0xcc)
+REG32(DPORT_CORE_RST_EN, 0xd0)
+
 REG32(DPORT_CPU_INTR_FROM_CPU_0, 0xdc)
 REG32(DPORT_CPU_INTR_FROM_CPU_1, 0xe0)
 REG32(DPORT_CPU_INTR_FROM_CPU_2, 0xe4)
@@ -175,4 +181,3 @@ REG32(DPORT_CACHE_IA_INT_EN, 0x5A0)
 #define ESP32_DPORT_PRO_INTMATRIX_BASE    A_DPORT_PRO_MAC_INTR_MAP
 #define ESP32_DPORT_APP_INTMATRIX_BASE    A_DPORT_APP_MAC_INTR_MAP
 #define ESP32_DPORT_CROSSCORE_INT_BASE    A_DPORT_CPU_INTR_FROM_CPU_0
-

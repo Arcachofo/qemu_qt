@@ -77,6 +77,12 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
     case A_DPORT_CPU_PER_CONF:
         r = s->cpuperiod_sel;
         break;
+    case A_DPORT_WIFI_CLK_EN:
+        r = s->wifi_clk_en_reg;
+        break;
+    case A_DPORT_CORE_RST_EN:
+        r = s->core_rst_en_reg;
+        break;
     case A_DPORT_PRO_CACHE_CTRL:
         r = s->cache_state[0].cache_ctrl_reg;
         break;
@@ -155,6 +161,12 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
     case A_DPORT_CPU_PER_CONF:
         s->cpuperiod_sel = value & R_DPORT_CPU_PER_CONF_CPUPERIOD_SEL_MASK;
         qemu_irq_pulse(s->clk_update_req);
+        break;
+    case A_DPORT_WIFI_CLK_EN:
+        s->wifi_clk_en_reg = value;
+        break;
+    case A_DPORT_CORE_RST_EN:
+        s->core_rst_en_reg = value;
         break;
     case A_DPORT_PRO_CACHE_CTRL:
         if (FIELD_EX32(value, DPORT_PRO_CACHE_CTRL, CACHE_FLUSH_ENA)) {
@@ -372,6 +384,9 @@ static void esp32_dport_reset(DeviceState *dev)
     s->appcpu_clkgate_state = false;
     s->appcpu_reset_state = true;
     s->appcpu_stall_state = false;
+    /* Core-reset bits are retained, but the PHY blocks are not modeled here. */
+    s->wifi_clk_en_reg = ESP32_DPORT_WIFI_CLK_EN_RESET;
+    s->core_rst_en_reg = 0;
     s->cache_ill_trap_en_reg = 0;
     esp32_cache_reset(&s->cache_state[0]);
     esp32_cache_reset(&s->cache_state[1]);
