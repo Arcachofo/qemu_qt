@@ -28,6 +28,7 @@
 #include "qemu/timer.h"
 #include "hw/hw.h"
 #include "qemu/log.h"
+#include "system/simuliface.h"
 #include <math.h>       // for the sine wave generation
 
 
@@ -645,7 +646,6 @@ struct Stm32Adc {
     int curr_irq_level;
     int Vref; //mv
     int Vdda; //mv
-    unsigned short ADC_values[32];
 };
 /* functions added to adc*/
 //static void stm32_ADC_GPIO_check(Stm32Adc *s,int channel);
@@ -714,8 +714,7 @@ static void stm32_adc_start_conv( Stm32Adc* s )
         s->ADC_DR = (s->Vref=rand()%(s->Vdda-2400+1) + 2400); //Vref [2400 Vdda] mv
     }
     else{
-        //s->ADC_DR=((int)(1024.*(sin(2*M_PI*qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)/1e9)+1.))&0xfff);
-        s->ADC_DR = s->ADC_values[channel]&0xFFF;
+        s->ADC_DR = readReg( SIM_STM32_ADC_SAMPLE_BASE + channel ) & 0x0FFF;
     }
     s->ADC_SR  &= ~ADC_SR_EOC;
     s->ADC_CR2 &= ~ADC_CR2_SWSTART;
@@ -996,8 +995,6 @@ static void stm32_adc_init(Object *obj)
     s->conv_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)stm32_adc_conv_timer_expire, s);
     s->conv_timer_cont = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)stm32_adc_conv_timer_expire_cont, s);
 
-    memset(s->ADC_values, 0, sizeof(s->ADC_values));
-
     return ;
 }
 
@@ -1022,11 +1019,6 @@ void stm32_adc_set_rcc(Stm32Adc *adc, Stm32Rcc* rcc)
 void stm32_adc_set_gpio(Stm32Adc *adc, Stm32Gpio** gpio)
 {
     adc->stm32_gpio = gpio;
-}
-
-void stm32_adc_set_channel_value(Stm32Adc *adc, const unsigned int channel, const unsigned short value)
-{
-    adc->ADC_values[channel]=value;
 }
 
 static Property stm32_adc_properties[] = {

@@ -68,6 +68,10 @@ enum simAction{
 // Keep in sync with the SimulIDE-side SIM_STM32_ADC_SAMPLE_BASE.
 #define SIM_STM32_ADC_SAMPLE_BASE 0xF0000000ULL
 
+// Keep in sync with the SimulIDE-side SIM_STM32_DAC_OUTPUT_BASE.
+#define SIM_STM32_DAC_OUTPUT_BASE 0xF0000020ULL
+#define SIM_STM32_DAC_OUTPUT_ENABLED (1ULL << 32)
+
 extern volatile qemuArena_t* m_arena;
 // ------------------------------------------------
 

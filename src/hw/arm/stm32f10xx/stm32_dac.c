@@ -24,6 +24,7 @@
 #include "chardev/char-fe.h"
 #include "qemu/bitops.h"
 #include "qemu/timer.h"
+#include "system/simuliface.h"
 #include "hw/hw.h"
 #include <math.h>       // for the sine wave generation
 #include <inttypes.h>
@@ -64,6 +65,11 @@
 #define DAC_DHR8RD_OFFSET 0x28
 #define DAC_DOR1_OFFSET 0x2c
 #define DAC_DOR2_OFFSET 0x30
+
+#define DAC_CR_EN1_BIT 0
+#define DAC_CR_EN2_BIT 16
+
+static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel);
 
 
 struct Stm32Dac {
@@ -313,6 +319,7 @@ static void stm32_dac_conv_DACC1(void *opaque)
 
    // TODO: factor this with stm32_dav_conv_DACC2
    printf("DAC1output:%d\n",(s->Vref*(s->DAC_DOR1 & 0xfff))/4095);
+   stm32_dac_publish_output(s, 1);
    /*
    FILE* fichier=fopen("DAC_OUT_PUT1.txt", "a");
    fprintf(fichier, "%d\n",(s->Vref*(s->DAC_DOR1 & 0xfff))/4095);
@@ -332,11 +339,34 @@ static void stm32_dac_conv_DACC2(void *opaque)
 
    // TODO: factor this with stm32_dav_conv_DACC1
    printf("DAC2output:%d\n",(s->Vref*(s->DAC_DOR2 & 0xfff))/4095);
+   stm32_dac_publish_output(s, 2);
    /*
    FILE* fichier=fopen("DAC_OUT_PUT2.txt", "a");
    fprintf(fichier, "%d\n",(s->Vref*(s->DAC_DOR2 & 0xfff))/4095);
    fclose(fichier);
    */
+}
+
+static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel)
+{
+    uint32_t code;
+    unsigned enable_bit;
+
+    if (channel == 1) {
+        code = s->DAC_DOR1 & 0x0fff;
+        enable_bit = DAC_CR_EN1_BIT;
+    } else {
+        code = s->DAC_DOR2 & 0x0fff;
+        enable_bit = DAC_CR_EN2_BIT;
+    }
+
+    uint32_t millivolts = (s->Vref * code) / 4095;
+    uint64_t output = millivolts;
+    if (extract32(s->DAC_CR, enable_bit, 1)) {
+        output |= SIM_STM32_DAC_OUTPUT_ENABLED;
+    }
+
+    writeReg(SIM_STM32_DAC_OUTPUT_BASE + channel - 1, output);
 }
 
 
@@ -398,6 +428,10 @@ static void stm32_dac_write(void *opaque, hwaddr offset,
            if(((s->DAC_CR >> DAC_CR_TSEL2_START) & 0x7)!=0 &&
               ((s->DAC_CR >> DAC_CR_TSEL2_START) & 0x7)!=0x7)
             hw_error("software triger is only supported \n");
+
+           // Reflect channel enable/disable changes immediately at the pins.
+           stm32_dac_publish_output(s, 1);
+           stm32_dac_publish_output(s, 2);
 
            break;
         case DAC_SWTRIGR_OFFSET:
