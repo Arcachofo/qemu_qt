@@ -228,6 +228,9 @@ void stm32_rcc_set_periph_clk_irq( Stm32Rcc *s, stm32_periph_t periph, qemu_irq 
 /* Gets the frequency of the specified peripheral clock. */
 uint32_t stm32_rcc_get_periph_freq( Stm32Rcc *s, stm32_periph_t periph );
 
+/* Gets the timer input frequency, including the STM32F1 APB timer multiplier. */
+uint32_t stm32_rcc_get_timer_freq( Stm32Rcc *s, stm32_periph_t periph );
+
 //uint32_t stm32_rcc_get_rtc_freq( Stm32Rcc *s );
 
 void stm32_RCC_CSR_write( Stm32Rcc *s, uint32_t new_value, bool init);

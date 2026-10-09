@@ -768,6 +768,29 @@ uint32_t stm32_rcc_get_periph_freq( Stm32Rcc *s, stm32_periph_t periph )
     return clktree_get_output_freq(clk);
 }
 
+uint32_t stm32_rcc_get_timer_freq( Stm32Rcc *s, stm32_periph_t periph )
+{
+    uint32_t pclk = stm32_rcc_get_periph_freq( s, periph );
+    uint32_t ppre;
+
+    switch( periph )
+    {
+    case STM32_TIM1:
+    case STM32_TIM8:
+    case STM32_TIM9:
+    case STM32_TIM10:
+    case STM32_TIM11:
+        ppre = s->RCC_CFGR_PPRE2;
+        break;
+    default:
+        ppre = s->RCC_CFGR_PPRE1;
+        break;
+    }
+
+    /* F1 timer clocks are x2 PCLK only when the APB prescaler is not /1. */
+    return pclk * (ppre < 4 ? 1 : 2);
+}
+
 //void stm32_RCC_reboot( Stm32Rcc *s, uint32_t new_value, bool init )
 //{
 //    s->RCC_CSR_LPWRRSTFb = new_value >> RCC_CSR_LPWRRSTF_BIT;

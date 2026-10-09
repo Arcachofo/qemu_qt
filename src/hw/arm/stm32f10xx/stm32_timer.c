@@ -70,6 +70,8 @@
 #define TIMER_DMAR_OFFSET  0x4C
 
 #define CR1_CEN 1<<0
+#define CR1_UDIS 1<<1
+#define CR1_URS 1<<2
 #define CR1_OPM 1<<3
 
 #define STM32_TIM_SYNC "stm32_tim_sync"
@@ -175,9 +177,22 @@ static inline void Stm32_channel_setPin( Stm32Channel* ch, bool state )
     /// doAction();
 }
 
+static inline void Stm32_channel_drive( Stm32Channel* ch, bool state )
+{
+    if( ch->CCE && !ch->CCS )
+        Stm32_channel_setPin( ch, state ^ ch->inverted );
+}
+
+static void stm32_timer_cancel_matches( Stm32Timer *s )
+{
+    for( int i=0; i<4; ++i ) timer_del( &s->channels[i].match_timer );
+}
+
 static void Stm32_channel_match_event( void* opaque )
 {
     Stm32Channel* ch = (Stm32Channel*) opaque;
+
+    if( !ch->parent_timer->enabled ) return;
 
     bool state = ch->lastState;
 
@@ -204,7 +219,7 @@ static void Stm32_channel_match_event( void* opaque )
     ch->lastState = state;
     //printf("Stm32_channel_match_event %i OCM: %i at %lu\n", ch->number, ch->OCM, getQemu_ps() );fflush( stdout );
 
-    Stm32_channel_setPin( ch, state );
+    Stm32_channel_drive( ch, state );
 }
 
 static void Stm32_channel_ovf_event( Stm32Channel* ch )
@@ -213,6 +228,9 @@ static void Stm32_channel_ovf_event( Stm32Channel* ch )
 
     double match_count;
     Stm32Timer* p_timer = ch->parent_timer;
+
+    timer_del( &ch->match_timer );
+    if( ch->CCR > p_timer->arr ) return;
 
     if( p_timer->direction == TIMER_UP_COUNT ) match_count = ch->CCR;
     else                                       match_count = p_timer->arr - ch->CCR;
@@ -226,8 +244,6 @@ static void Stm32_channel_ovf_event( Stm32Channel* ch )
     timer_mod_ns( &ch->match_timer, time );    // Schedule next match event
 
     //printf("Stm32_channel_ovf_event %i %lu\n", ch->number, getQemu_ps() );fflush( stdout );
-    //if( !ch->CCE ) return;
-
     bool state = ch->lastState;
     switch( ch->OCM ) {
     case 0: return;  // Frozen: No output
@@ -250,26 +266,37 @@ static void Stm32_channel_ovf_event( Stm32Channel* ch )
     }
     if( ch->lastState == state ) return;
     ch->lastState = state;
-    Stm32_channel_setPin( ch, state );
+    Stm32_channel_drive( ch, state );
 }
 
 static inline void Stm32_channel_write_CCER( Stm32Channel* ch, uint8_t ccer )
 {
     uint8_t cce = ccer & 0b01; // Input/Output Enable
-    if( ch->CCE != cce )
+    uint8_t inverted = (ccer & 0b10) != 0;
+    bool was_enabled = ch->CCE;
+    bool polarity_changed = ch->inverted != inverted;
+
+    ch->CCE = cce;
+    ch->inverted = inverted;
+
+    if( was_enabled && !cce && !ch->CCS )
     {
-        ch->CCE = cce;
-        /// Set actual pin out enabled
+        /* The co-simulation pin has no high-impedance handoff; drive its
+         * inactive level so a disabled channel cannot leave a stale PWM level. */
+        Stm32_channel_setPin( ch, ch->inverted );
     }
-    ch->inverted = ccer & 0b10; // Polarity
+    else if( cce && (!was_enabled || polarity_changed) && !ch->CCS )
+        Stm32_channel_drive( ch, ch->lastState );
 }
 
 static inline void Stm32_channel_write_CCMR( Stm32Channel* ch, uint8_t ccmr )
 {
     if( ch->CCMR == ccmr ) return;
     ch->CCMR = ccmr;
+    timer_del( &ch->match_timer );
 
     uint8_t ccs = ccmr & 0b11;
+    bool was_output = !ch->CCS;
     if( ch->CCS != ccs )
     {
         ch->CCS = ccs;
@@ -282,6 +309,11 @@ static inline void Stm32_channel_write_CCMR( Stm32Channel* ch, uint8_t ccmr )
         default: break;
         }
     }
+
+    if( was_output && ccs && ch->CCE )
+        Stm32_channel_setPin( ch, ch->inverted );
+    else if( !was_output && !ccs )
+        Stm32_channel_drive( ch, ch->lastState );
 
     if( ccs ) // Input
     {
@@ -306,8 +338,8 @@ static inline void Stm32_channel_write_CCMR( Stm32Channel* ch, uint8_t ccmr )
             case 1:                                    break;   // OCxREF High at match
             case 2:                                    break;   // OCxREF Low  at match
             case 3:                                    break;   // OCxREF Toggle at match
-            case 4: Stm32_channel_setPin( ch, false ); break;   // OCxREF is forced low
-            case 5: Stm32_channel_setPin( ch, true );  break;   // OCxREF is forced high
+            case 4: ch->lastState = false; Stm32_channel_drive( ch, false ); break; // Forced low
+            case 5: ch->lastState = true;  Stm32_channel_drive( ch, true );  break; // Forced high
             case 6:                                    break;   // PWM mode 1, Birirectional: High below math
             case 7:                                    break;   // PWM mode 2, Birirectional: Low below math
             default: break;
@@ -325,7 +357,14 @@ static void Stm32_channel_init( Stm32Channel* ch, Stm32Timer* timer, uint8_t ch_
 
     ch->number = ch_number;
     ch->parent_timer = timer;
-    // Initialize variables
+    ch->CCR = 0;
+    ch->CCMR = 0;
+    ch->CCS = 0;
+    ch->OCM = 0;
+    ch->IC_presc = 1;
+    ch->CCE = 0;
+    ch->inverted = 0;
+    ch->lastState = false;
 }
 
 // -------------------------------------------------------
@@ -334,20 +373,23 @@ static void Stm32_channel_init( Stm32Channel* ch, Stm32Timer* timer, uint8_t ch_
 
 static void stm32_timer_updt_freq( Stm32Timer *s )
 {
-    // Why do we need to multiply the frequency by 2? This is how real hardware behaves.
-    double freq = 2*(double)stm32_rcc_get_periph_freq(s->stm32_rcc, s->periph) / (double)(s->psc + 1);
+    double timer_clk = stm32_rcc_get_timer_freq( s->stm32_rcc, s->periph );
+    double freq = timer_clk / (double)(s->psc + 1);
 
     if( s->frequency == freq ) return;
     s->frequency = freq;
 
-    double ps_tick = (double)freq/1000000;
-    ps_tick = 1000000/ps_tick;
-    s->ps_per_tick = ps_tick;
+    s->ps_per_tick = freq > 0 ? 1.0e12 / freq : 0;
 
-    if( freq != 0 ) {
-        ptimer_set_freq( s->timer, freq );
-        //printf( "%s Update freq = %d presc = %d\n", stm32_periph_name(s->periph), clk_freq, (s->psc + 1) );
+    if( freq <= 0 )
+    {
+        ptimer_stop( s->timer );
+        stm32_timer_cancel_matches( s );
+        return;
     }
+
+    ptimer_set_freq( s->timer, (uint32_t)freq );
+    if( s->enabled ) ptimer_run( s->timer, s->oneShot );
 }
 
 static void stm32_timer_clk_irq_handler( void *opaque, int n, int level )
@@ -378,16 +420,15 @@ static void stm32_timer_set_count( Stm32Timer *s, uint16_t cnt )
     DPRINTF("%s cnt = %x\n", stm32_periph_name(s->periph), stm32_timer_get_count(s));
 }
 
-static void stm32_timer_update_UIF( Stm32Timer *s, uint8_t value )
+static void stm32_timer_update_irq( Stm32Timer *s )
 {
-    //printf("stm32_timer_update_UIF %i\n", s->sr & 0x1);
-    if( !(s->sr & 0x1) )
-    {
-        //s->sr &= ~0x1; /* update interrupt flag in status reg */
-        s->sr |= (value & 0x1);
-        s->dier |= 0x01;                 //FIXME what value must be used? RESET = 0
-        qemu_set_irq( s->irq, value );
-    }
+    qemu_set_irq( s->irq, (s->sr & s->dier & 0x1EFF) != 0 );
+}
+
+static void stm32_timer_set_UIF( Stm32Timer *s )
+{
+    s->sr |= 1;
+    stm32_timer_update_irq( s );
 }
 
 static void stm32_timer_ovf( void *opaque ) // overflow
@@ -407,7 +448,7 @@ static void stm32_timer_ovf( void *opaque ) // overflow
     //lastTime = qemuTime_ns;
 
     //s->itr = 1;
-    stm32_timer_update_UIF( s, 1 );
+    if( !(s->cr1 & CR1_UDIS) ) stm32_timer_set_UIF( s );
 
     //ptimer_set_count( s->timer, s->arr ); // Reset Qemu timer directly (it is count down)
 
@@ -417,7 +458,12 @@ static void stm32_timer_ovf( void *opaque ) // overflow
         else                                 s->direction = TIMER_UP_COUNT;
     }
 
-    if( s->oneShot ) s->cr1 &= ~CR1_CEN; // One shot, clear Enable flag
+    if( s->oneShot )
+    {
+        s->cr1 &= ~CR1_CEN;
+        s->enabled = 0;
+        stm32_timer_cancel_matches( s );
+    }
 }
 
 static void stm32_timer_updt_period( Stm32Timer *s ) // Set overflow period
@@ -435,27 +481,24 @@ static inline void stm32_timer_write_CR1( Stm32Timer *s, uint64_t value )
     uint8_t enabled = value & CR1_CEN;
     uint8_t oneShot = value & CR1_OPM;
 
+    if( !enabled ) // CMS can only be changed while the counter is disabled.
+    {
+        uint8_t CMS = (value & 0b1100000) >> 5;
+        s->bidirectional = CMS != 0;
+    }
+
     if( s->enabled != enabled || s->oneShot != oneShot )
     {
         s->enabled = enabled;
         s->oneShot = oneShot;
 
-        if( !enabled ) //Can't switch from edge-aligned to center-aligned if enabled (CEN=1)
-        {
-            uint8_t CMS = (value & 0b1100000) >> 5;
-
-            switch( CMS ) {
-            case 0: s->bidirectional = 0; break;
-            case 1: //break;
-            case 2: //break;
-            case 3: s->bidirectional = 1; break;
-            default: break;
-            }
-        }
-
         ptimer_transaction_begin(s->timer);
-        if( enabled ) ptimer_run( s->timer, s->oneShot ); // DPRINTF("%s Enabling timer\n", stm32_periph_name(s->periph));
-        else          ptimer_stop( s->timer );            // DPRINTF("%s Disabling timer\n", stm32_periph_name(s->periph));
+        if( enabled && s->frequency > 0 ) ptimer_run( s->timer, s->oneShot );
+        else
+        {
+            ptimer_stop( s->timer );
+            stm32_timer_cancel_matches( s );
+        }
         ptimer_transaction_commit(s->timer);
     }
     if( !s->bidirectional )
@@ -521,18 +564,26 @@ static void stm32_timer_write( void * opaque, hwaddr offset, uint64_t value, uns
     case TIMER_CR1_OFFSET:  stm32_timer_write_CR1( s, value );   break;
     case TIMER_CR2_OFFSET:  s->cr2  = value & 0xF8;              qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: CR2 not supported"); break;
     case TIMER_SMCR_OFFSET: s->smcr = value;                     qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: SMCR not supported"); break;
-    case TIMER_DIER_OFFSET: s->dier = value & 0x5F5F;            DPRINTF("%s dier = %x\n", stm32_periph_name(s->periph), s->dier); break;
+    case TIMER_DIER_OFFSET: s->dier = value & 0x5F5F;            stm32_timer_update_irq( s ); DPRINTF("%s dier = %x\n", stm32_periph_name(s->periph), s->dier); break;
     case TIMER_SR_OFFSET:{
-            s->sr ^= (value ^ 0xFFFF);
-            s->sr &= 0x1eFF;                                     DPRINTF("%s sr = %x\n", stm32_periph_name(s->periph), s->sr);
-            stm32_timer_update_UIF(s, s->sr & 0x1);
+            /* STM32 status flags are cleared by writing zero. */
+            s->sr &= value & 0x1EFF;                             DPRINTF("%s sr = %x\n", stm32_periph_name(s->periph), s->sr);
+            stm32_timer_update_irq( s );
         }break;
     case TIMER_EGR_OFFSET:{
-            uint16_t egr = value & 0x1E;
-            if( s->egr == egr ) return;
-            s->egr = egr;                                        DPRINTF("%s egr = %x\n", stm32_periph_name(s->periph), s->egr);
-            if (value & 0x40) s->sr |= 0x40;                     // TG bit
-            if (value & 0x1)  stm32_timer_updt_period( s );      // UG bit - reload count
+            /* EGR is command-like: every write is processed and bits self-clear. */
+            s->egr = 0;
+            if( value & 0x40 )
+            {
+                s->sr |= 0x40;                                   // Trigger flag
+                stm32_timer_update_irq( s );
+            }
+            if( value & 0x1 )
+            {
+                stm32_timer_updt_period( s );
+                stm32_timer_set_count( s, s->direction == TIMER_DOWN_COUNT ? s->arr : 0 );
+                if( !(s->cr1 & (CR1_UDIS | CR1_URS)) ) stm32_timer_set_UIF( s );
+            }
         } break;
     case TIMER_CCMR1_OFFSET:{
             uint16_t ccmr1 = value;
@@ -561,10 +612,10 @@ static void stm32_timer_write( void * opaque, hwaddr offset, uint64_t value, uns
             stm32_timer_updt_period( s );
         }break;
     case TIMER_RCR_OFFSET:  s->rcr = value;                      qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: RCR not supported"); break;
-    case TIMER_CCR1_OFFSET: s->channels[0].CCR = value;          DPRINTF("%s ccr1 = %x\n", stm32_periph_name(s->periph), s->channels[0].CCR); break;
-    case TIMER_CCR2_OFFSET: s->channels[1].CCR = value;          DPRINTF("%s ccr2 = %x\n", stm32_periph_name(s->periph), s->channels[1].CCR); break;
-    case TIMER_CCR3_OFFSET: s->channels[2].CCR = value;          DPRINTF("%s ccr3 = %x\n", stm32_periph_name(s->periph), s->channels[2].CCR); break;
-    case TIMER_CCR4_OFFSET: s->channels[3].CCR = value;          DPRINTF("%s ccr4 = %x\n", stm32_periph_name(s->periph), s->channels[3].CCR); break;
+    case TIMER_CCR1_OFFSET: timer_del( &s->channels[0].match_timer ); s->channels[0].CCR = value; DPRINTF("%s ccr1 = %x\n", stm32_periph_name(s->periph), s->channels[0].CCR); break;
+    case TIMER_CCR2_OFFSET: timer_del( &s->channels[1].match_timer ); s->channels[1].CCR = value; DPRINTF("%s ccr2 = %x\n", stm32_periph_name(s->periph), s->channels[1].CCR); break;
+    case TIMER_CCR3_OFFSET: timer_del( &s->channels[2].match_timer ); s->channels[2].CCR = value; DPRINTF("%s ccr3 = %x\n", stm32_periph_name(s->periph), s->channels[2].CCR); break;
+    case TIMER_CCR4_OFFSET: timer_del( &s->channels[3].match_timer ); s->channels[3].CCR = value; DPRINTF("%s ccr4 = %x\n", stm32_periph_name(s->periph), s->channels[3].CCR); break;
     case TIMER_BDTR_OFFSET: s->bdtr = value;                     qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: BDTR not supported"); break;
     case TIMER_DCR_OFFSET:  s->dcr  = value;                     qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: DCR not supported"); break;
     case TIMER_DMAR_OFFSET: s->dmar = value;                     qemu_log_mask(LOG_GUEST_ERROR, "stm32_timer: DMAR not supported"); break;
@@ -606,6 +657,8 @@ static void stm32_timer_realize(DeviceState *dev, Error **errp)
                            //PTIMER_POLICY_NO_COUNTER_ROUND_DOWN);
 
     s->cr1   = 0;
+    s->cr2   = 0;
+    s->smcr  = 0;
     s->dier  = 0;
     s->sr    = 0;
     s->egr   = 0;
@@ -614,9 +667,15 @@ static void stm32_timer_realize(DeviceState *dev, Error **errp)
     s->ccer  = 0;
     s->psc   = 0;
     s->arr   = 0;
+    s->rcr   = 0;
+    s->bdtr  = 0;
+    s->dcr   = 0;
+    s->dmar  = 0;
 
     s->enabled = 0;
     s->oneShot = 0;
+    s->bidirectional = 0;
+    s->ps_per_tick = 0;
 
     s->frequency = 0;
 
