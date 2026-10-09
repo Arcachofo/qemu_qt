@@ -26,8 +26,12 @@ typedef struct qemuArena{
     uint64_t running;
     int64_t  loop_timeout_ns;
     double   ps_per_inst;
-    uint64_t i2cRxData;  // Last byte received by the SimulIDE ESP32 TWI bridge
+    uint64_t i2cRxData;  // Last byte received by a SimulIDE TWI bridge
     uint64_t i2cRxReady; // Set after i2cRxData is published
+    uint64_t stm32I2cRxData[2];
+    uint64_t stm32I2cRxReady[2];
+    uint64_t stm32I2cAck[2];
+    uint64_t stm32I2cAckReady[2];
 } qemuArena_t;
 
 enum esp32Actions{
@@ -60,6 +64,9 @@ enum simAction{
     SIM_GPIO_IN,
     SIM_EVENT=1<<7,
 };
+
+// Keep in sync with the SimulIDE-side SIM_STM32_ADC_SAMPLE_BASE.
+#define SIM_STM32_ADC_SAMPLE_BASE 0xF0000000ULL
 
 extern volatile qemuArena_t* m_arena;
 // ------------------------------------------------
