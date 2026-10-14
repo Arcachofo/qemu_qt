@@ -373,7 +373,7 @@ typedef struct stm32I2c stm32I2c;
 #define TYPE_STM32_I2C "stm32.i2c"
 #define STM32_I2C(obj) OBJECT_CHECK(stm32I2c, (obj), TYPE_STM32_I2C)
 
-void stm32_i2c_set_number( stm32I2c *spi, int i2c_num );
+void stm32_i2c_set_number( stm32I2c *i2c, int i2c_num );
 
 /* SPI */
 typedef struct Stm32Spi Stm32Spi;

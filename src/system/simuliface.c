@@ -240,7 +240,7 @@ void waitForSynch(void)
     if( m_arena->irqNumber ) setInterrupt();
 }
 
-static void simu_event( void* opaque )
+static void simu_event( void* )
 {
     if( !m_arena->running ) return;
 

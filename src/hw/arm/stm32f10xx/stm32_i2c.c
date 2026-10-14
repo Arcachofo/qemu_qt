@@ -27,8 +27,9 @@
 #include "hw/sysbus.h"
 #include "hw/arm/stm32f10xx/stm32f10xx.h"
 #include "hw/irq.h"
-#include "qemu/log.h"
 #include "qemu/timer.h"
+
+#include "hw/i2c/avrtwicodes.h"
 
 #include "system/simuliface.h"
 
@@ -45,12 +46,14 @@
 #define I2C_CR1_WRITABLE_MASK 0xBFFB
 #define I2C_CR2_WRITABLE_MASK 0x1F3F
 #define I2C_CCR_WRITABLE_MASK 0xCFFF
-#define I2C_RX_RETRIES 16
 
 #define I2C_BRIDGE_ADDRESS (1 << 15)
 #define I2C_BRIDGE_READ    (1 << 14)
 #define I2C_BRIDGE_ACK     (1 << 13)
 #define I2C_BRIDGE_STOP    (1 << 12)
+
+#define STM32_I2C_TWI_PENDING       0xfe
+#define STM32_I2C_STATE_RETRY_LIMIT 1000
 
 // CR1 bits
 #define PE_bit          (1<<0)
@@ -100,8 +103,6 @@
 #define TRA_bit         (1<<2)
 
 
-#define DPRINTF(fmt, ...)
-
 typedef struct stm32I2c {
     SysBusDevice busdev;
     MemoryRegion iomem;
@@ -123,11 +124,14 @@ typedef struct stm32I2c {
     uint16_t I2C_SR2  ;
     uint16_t I2C_CCR  ;
     uint16_t I2C_TRISE;
+    uint64_t bit_time_ns;
 
     int clrseq;
     int needstop;
-    int rxWaitCount;
     int pending_op;
+    uint32_t state_wait_retries;
+    bool expected_read;
+    bool expected_ack;
     int rx_buff_valid;
 
     uint8_t number;
@@ -170,160 +174,217 @@ static void stm32_i2c_update_irq(stm32I2c *s)
         }
     }
 
-    DPRINTF("%s %s: setting evt_irq to %d\n", __func__, s->busdev.parent_obj.id, !!new_evt_irq_level);
     qemu_set_irq(s->evt_irq, !!new_evt_irq_level);
 
-    DPRINTF("%s %s: setting err_irq to %d\n", __func__, s->busdev.parent_obj.id, !!new_err_irq_level);
     qemu_set_irq(s->err_irq, !!new_err_irq_level);
 }
 
-static uint64_t stm32_i2c_bit_time_ns(stm32I2c *s)
+static void stm32_i2c_update_bit_time_ns(stm32I2c *s)
 {
     uint64_t pclk_hz = (uint64_t)(s->I2C_CR2 & 0x3f) * 1000000;
     uint64_t ccr = s->I2C_CCR & 0x0fff;
     uint64_t clocks;
 
-    if (pclk_hz < 2000000) {
-        pclk_hz = 2000000;
-    }
-    if (!ccr) {
-        ccr = 1;
-    }
+    if (pclk_hz < 2000000) pclk_hz = 2000000;
 
-    if (s->I2C_CCR & (1 << 15)) {
-        clocks = ccr * ((s->I2C_CCR & (1 << 14)) ? 25 : 3);
-    } else {
-        clocks = ccr * 2;
-    }
+    if (!ccr) ccr = 1;
 
-    return MAX(1ULL, (clocks * 1000000000ULL + pclk_hz - 1) / pclk_hz);
+    if (s->I2C_CCR & (1 << 15)) clocks = ccr * ((s->I2C_CCR & (1 << 14)) ? 25 : 3);
+    else                        clocks = ccr * 2;
+
+    s->bit_time_ns = MAX(1ULL, (clocks * 1000000000ULL + pclk_hz - 1) / pclk_hz);
 }
 
-static void stm32_i2c_schedule(stm32I2c *s, int operation, uint64_t bit_count)
+static void stm32_i2c_schedule(stm32I2c *s, int operation, uint64_t bit_count,
+                               bool expected_ack)
 {
-    uint64_t delay_ns = stm32_i2c_bit_time_ns(s) * bit_count;
+    uint64_t delay_ns = s->bit_time_ns * bit_count + s->bit_time_ns/2;
+    uint64_t now_ns = getQemu_ns();
 
     s->pending_op = operation;
-    s->rxWaitCount = 0;
-    timer_mod_ns(&s->event_timer, getQemu_ns() + MAX(1ULL, delay_ns));
+    s->state_wait_retries = 0;
+    s->expected_ack = expected_ack;
+    if (operation == I2C_OP_ADDRESS)
+        s->expected_read = !(s->I2C_SR2 & TRA_bit);
+
+    timer_mod_ns(&s->event_timer, now_ns + delay_ns );
 }
 
 static void stm32_i2c_stop(stm32I2c *s);
 
 static bool stm32_i2c_waiting_for_receiver_address(stm32I2c *s)
 {
-    return (s->I2C_SR2 & MSL_bit) && !(s->I2C_SR2 & TRA_bit) &&
-           (s->I2C_SR1 & ADDR_bit);
+    return (s->I2C_SR2 & MSL_bit)
+       && !(s->I2C_SR2 & TRA_bit)
+       &&  (s->I2C_SR1 & ADDR_bit);
 }
 
 static void stm32_i2c_request_receive(stm32I2c *s)
 {
-    m_arena->stm32I2cRxReady[s->number] = 0;
+    bool ack = s->I2C_CR1 & ACK_bit;
+    m_arena->i2cRxReady[s->number] = 0;
     writeReg((s->iomem.addr & 0x000fffff) + I2C_DR_OFFSET,
-             I2C_BRIDGE_READ | ((s->I2C_CR1 & ACK_bit) ? I2C_BRIDGE_ACK : 0));
-    stm32_i2c_schedule(s, I2C_OP_RECEIVE, 9);
+             I2C_BRIDGE_READ | (ack ? I2C_BRIDGE_ACK : 0));
+    stm32_i2c_schedule(s, I2C_OP_RECEIVE, 9, ack);
 }
 
 static void stm32_i2c_start_stop(stm32I2c *s)
 {
     s->needstop = 0;
     writeReg((s->iomem.addr & 0x000fffff) + I2C_DR_OFFSET, I2C_BRIDGE_STOP);
-    stm32_i2c_schedule(s, I2C_OP_STOP, 1);
+    stm32_i2c_schedule(s, I2C_OP_STOP, 1, false);
+}
+
+/* Poll the SimulIDE side again later: the pin-level engine runs on us-scale
+   clock events, so the expected TWI state may not be visible yet when the
+   QEMU timer fires. Returns true if the operation is still pending (the
+   caller must return immediately WITHOUT clearing pending_op), false when
+   the retry budget is exhausted (caller must report a terminal failure). */
+static bool stm32_i2c_event_retry(stm32I2c *s)
+{
+    uint64_t now_ns = getQemu_ns();
+
+    if (s->state_wait_retries < STM32_I2C_STATE_RETRY_LIMIT) {
+        s->state_wait_retries++;
+        timer_mod_ns(&s->event_timer, now_ns + 1000);
+        return true;
+    }
+    return false;
+}
+
+static void stm32_i2c_event_timeout(stm32I2c *s, int operation)
+{
+    printf("Qemu: stm32_i2c_event timed out waiting for operation %d\n", operation);
+
+    /* A bridge timeout is not evidence of an I2C NACK or successful transfer.
+       Report it as a bus error and leave operation-specific success flags clear. */
+    s->I2C_SR1 |= BERR_bit;
+
+    if (operation == I2C_OP_START)
+        s->I2C_CR1 &= ~START_bit;
+    else if (operation == I2C_OP_RECEIVE)
+        m_arena->i2cRxReady[s->number] = 0;
+    else if (operation == I2C_OP_STOP) {
+        /* Do not re-dispatch a STOP that the bridge failed to complete. Keep
+           MSL/BUSY set until firmware retries STOP or resets the peripheral. */
+        s->I2C_CR1 &= ~STOP_bit;
+        s->needstop = 0;
+    }
 }
 
 static void stm32_i2c_event(void *opaque)
 {
     stm32I2c *s = opaque;
+
     int operation = s->pending_op;
-    bool acknowledged = true;
+    bool acknowledged = false;
 
     if (operation == I2C_OP_NONE) {
         return;
     }
 
-    if (operation == I2C_OP_RECEIVE && !m_arena->stm32I2cRxReady[s->number]) {
-        if (s->rxWaitCount++ < I2C_RX_RETRIES) {
-            timer_mod_ns(&s->event_timer,
-                         getQemu_ns() + stm32_i2c_bit_time_ns(s));
-            return;
+    uint64_t state = readReg( (s->iomem.addr & 0x000FFFFF) ); // This synchronizes with SimulIDE
+
+    switch (operation) {
+    case I2C_OP_NONE: return; // Handled before synchronizing with SimulIDE.
+    case I2C_OP_START:
+        if (state == TWI_START || state == TWI_REP_START) //
+        {
+            s->I2C_CR1 &= ~START_bit;
+            s->I2C_SR1 |= SB_bit;
+            s->I2C_SR2 |= MSL_bit | BUSY_bit;
         }
-        s->I2C_SR1 |= AF_bit;
-        s->I2C_DR = 0xff;
-        s->I2C_SR1 |= RxNE_bit;
-    } else if (operation == I2C_OP_RECEIVE) {
-        uint16_t data = m_arena->stm32I2cRxData[s->number] & 0xff;
-        m_arena->stm32I2cRxReady[s->number] = 0;
-        if (s->I2C_SR1 & RxNE_bit) {
-            if (s->rx_buff_valid) {
-                s->I2C_SR1 |= OVR_bit;
-            } else {
-                s->RX_BUFF = data;
-                s->rx_buff_valid = 1;
-                s->I2C_SR1 |= BTF_bit;
+        else if (stm32_i2c_event_retry(s)) return; // state not visible yet, poll again
+        else stm32_i2c_event_timeout(s, operation);
+
+        break;
+    case I2C_OP_ADDRESS:
+        bool ok = false;
+        if (s->expected_read) {
+            acknowledged = (state == TWI_MRX_ADR_ACK);
+            ok = acknowledged || (state == TWI_MRX_ADR_NACK);
+        }else{
+            acknowledged = (state == TWI_MTX_ADR_ACK);
+            ok = acknowledged || (state == TWI_MTX_ADR_NACK);
+        }
+
+        if( !ok ) {
+            /* State not visible yet: poll again WITHOUT touching ADDR/AF,
+               they are only valid once the address byte was actually ACKed
+               or NACKed on the bus. */
+            if (stm32_i2c_event_retry(s)) return;
+            stm32_i2c_event_timeout(s, operation);
+            break;
+        }
+
+        if (acknowledged) s->I2C_SR1 |= ADDR_bit;
+        else              s->I2C_SR1 |= AF_bit;
+        break;
+    case I2C_OP_TRANSMIT:
+        acknowledged = (state == TWI_MTX_DATA_ACK);
+
+        if( acknowledged || (state == TWI_MTX_DATA_NACK) ){
+            if (!acknowledged) s->I2C_SR1 |= AF_bit;
+            s->I2C_SR1 |= TxE_bit | BTF_bit;
+        }
+        else if (stm32_i2c_event_retry(s)) return; // state not visible yet, poll again
+        else stm32_i2c_event_timeout(s, operation);
+        break;
+    case I2C_OP_RECEIVE: 
+        if( state == TWI_MRX_DATA_ACK || state == TWI_MRX_DATA_NACK )
+        {
+            bool ack = (state == TWI_MRX_DATA_ACK);
+            if( ack != s->expected_ack ) {
+                printf("Qemu: stm32_i2c_event RECEIVE ACK mismatch expected=%d state=0x%02llx\n", s->expected_ack, state);
             }
-        } else {
-            s->I2C_DR = data;
-            s->I2C_SR1 |= RxNE_bit;
+
+            uint16_t data = m_arena->i2cRxData[s->number] & 0xff;
+            m_arena->i2cRxReady[s->number] = 0;
+
+            if (s->I2C_SR1 & RxNE_bit)
+            {
+                if (s->rx_buff_valid) s->I2C_SR1 |= OVR_bit;
+                else {
+                    s->RX_BUFF = data;
+                    s->rx_buff_valid = 1;
+                    s->I2C_SR1 |= BTF_bit;
+                }
+            } else {
+                s->I2C_DR = data;
+                s->I2C_SR1 |= RxNE_bit;
+            }
         }
-    } else if ((operation == I2C_OP_ADDRESS ||
-                operation == I2C_OP_TRANSMIT) &&
-               !m_arena->stm32I2cAckReady[s->number]) {
-        if (s->rxWaitCount++ < I2C_RX_RETRIES) {
-            timer_mod_ns(&s->event_timer,
-                         getQemu_ns() + stm32_i2c_bit_time_ns(s));
-            return;
-        }
-        acknowledged = false;
-    } else if (operation == I2C_OP_ADDRESS ||
-               operation == I2C_OP_TRANSMIT) {
-        acknowledged = m_arena->stm32I2cAck[s->number];
-        m_arena->stm32I2cAckReady[s->number] = 0;
+        else if (stm32_i2c_event_retry(s)) return; // state not visible yet, poll again
+        else stm32_i2c_event_timeout(s, operation);
+        break;
+    case I2C_OP_STOP:
+        if( state == TWI_NO_STATE ) stm32_i2c_stop(s);
+        else if (stm32_i2c_event_retry(s)) return; // state not visible yet, poll again
+        else stm32_i2c_event_timeout(s, operation);
+
+        break;
+    default:
+        printf("Qemu: stm32_i2c_event op=UNKNOWN(%d)\n", operation);
+        break;
     }
 
     s->pending_op = I2C_OP_NONE;
-    switch (operation) {
-    case I2C_OP_START:
-        s->I2C_CR1 &= ~START_bit;
-        s->I2C_SR1 |= SB_bit;
-        s->I2C_SR2 |= MSL_bit | BUSY_bit;
-        break;
-    case I2C_OP_ADDRESS:
-        if (acknowledged) {
-            s->I2C_SR1 |= ADDR_bit;
-        } else {
-            s->I2C_SR1 |= AF_bit;
-        }
-        break;
-    case I2C_OP_TRANSMIT:
-        if (!acknowledged) {
-            s->I2C_SR1 |= AF_bit;
-        }
-        s->I2C_SR1 |= TxE_bit | BTF_bit;
-        break;
-    case I2C_OP_RECEIVE:
-        if ((s->I2C_CR1 & ACK_bit) && !s->needstop && !s->rx_buff_valid) {
-            stm32_i2c_request_receive(s);
-        }
-        break;
-    case I2C_OP_STOP:
-        stm32_i2c_stop(s);
-        break;
-    default:
-        break;
-    }
+    s->state_wait_retries = 0;
+    bool waiting_for_address = stm32_i2c_waiting_for_receiver_address(s);
+    bool dispatch_stop = s->needstop &&
+                         s->pending_op == I2C_OP_NONE &&
+                         !waiting_for_address;
 
-    if (s->needstop && s->pending_op == I2C_OP_NONE &&
-        !stm32_i2c_waiting_for_receiver_address(s)) {
-        stm32_i2c_start_stop(s);
-    }
+    if (dispatch_stop) stm32_i2c_start_stop(s);
+
+
     stm32_i2c_update_irq(s);
 }
 
 static void stm32_i2c_stop(stm32I2c *s)
 {
-    if (s->I2C_SR2 & TRA_bit) {
-        s->I2C_SR1 &= ~(TxE_bit | BTF_bit);
-    }
+    if (s->I2C_SR2 & TRA_bit) s->I2C_SR1 &= ~(TxE_bit | BTF_bit);
+
     s->I2C_CR1 &= ~STOP_bit;
     s->I2C_SR2 &= ~(MSL_bit | BUSY_bit | TRA_bit);
     s->needstop = 0;
@@ -342,14 +403,16 @@ static uint64_t stm32_i2c_read(void *arg, hwaddr offset, unsigned size)
     case I2C_OAR2_OFFSET: r = s->I2C_OAR2; break;
     case I2C_DR_OFFSET:
         r = s->I2C_DR;
-        if (s->I2C_SR1 & BTF_bit) {
-            if (s->rx_buff_valid) {
-                s->I2C_DR = s->RX_BUFF;
-                s->rx_buff_valid = 0;
+        {
+            if (s->I2C_SR1 & BTF_bit) {
+                if (s->rx_buff_valid) {
+                    s->I2C_DR = s->RX_BUFF;
+                    s->rx_buff_valid = 0;
+                }
+                s->I2C_SR1 &= ~BTF_bit;
+            } else {
+                s->I2C_SR1 &= ~RxNE_bit;
             }
-            s->I2C_SR1 &= ~BTF_bit;
-        } else {
-            s->I2C_SR1 &= ~RxNE_bit;
         }
         s->clrseq = 0;
         if ((s->I2C_SR2 & MSL_bit) && !(s->I2C_SR2 & TRA_bit) &&
@@ -384,13 +447,21 @@ static uint64_t stm32_i2c_read(void *arg, hwaddr offset, unsigned size)
         break;
     }
 
-    if (s->needstop && s->pending_op == I2C_OP_NONE &&
-        !stm32_i2c_waiting_for_receiver_address(s)) {
+    bool waiting_for_address = stm32_i2c_waiting_for_receiver_address(s);
+    bool dispatch_stop = s->needstop &&
+                         s->pending_op == I2C_OP_NONE &&
+                         !waiting_for_address;
+    //if (s->needstop) {
+    //    printf("%llu - Qemu: stm32_i2c_read stop-check needstop=%d pending_op=%d waiting_for_receiver_address=%d dispatch=%d offset=0x%llx SR1=0x%04x SR2=0x%04x\n",
+    //           (unsigned long long)getQemu_ns(), s->needstop,
+    //            s->pending_op, waiting_for_address, dispatch_stop,
+    //            (unsigned long long)offset, (unsigned)s->I2C_SR1,
+    //            (unsigned)s->I2C_SR2);
+    //}
+    if (dispatch_stop) {
         stm32_i2c_start_stop(s);
     }
     stm32_i2c_update_irq(s);
-    DPRINTF("%s %s: offset 0x" HWADDR_FMT_plx ", result: 0x%x\n",
-            __func__, s->busdev.parent_obj.id, offset, r);
 
     return r;
 }
@@ -398,18 +469,26 @@ static uint64_t stm32_i2c_read(void *arg, hwaddr offset, unsigned size)
 static void stm32_i2c_write_CR1(stm32I2c *s, uint16_t value)
 {
     bool start = value & START_bit;
-    bool stop = value & STOP_bit;
+    bool stop  = value & STOP_bit;
     bool enabled;
     uint16_t newCR1 = value & I2C_CR1_WRITABLE_MASK;
 
-    if (s->clrseq && (s->I2C_SR1 & STOPF_bit)) {
+    //printf("%llu - Qemu: stm32_i2c_write_CR1 value=0x%04x newCR1=0x%04x start=%d stop=%d pending_op=%d needstop=%d\n",
+    //       (unsigned long long)getQemu_ns(), (unsigned)value,
+    //       (unsigned)newCR1, start, stop, s->pending_op, s->needstop);
+
+    if (s->clrseq && (s->I2C_SR1 & STOPF_bit))
         s->I2C_SR1 &= ~STOPF_bit;
-    }
+
     s->clrseq = 0;
 
-    if (newCR1 & SWRTS_bit) {
+    if (newCR1 & SWRTS_bit)
+    {
         timer_del(&s->event_timer);
         s->pending_op = I2C_OP_NONE;
+        s->state_wait_retries = 0;
+        s->expected_read = false;
+        s->expected_ack = false;
         s->I2C_CR1 = 0;
         s->I2C_CR2 = 0;
         s->I2C_OAR1 = 0;
@@ -420,10 +499,11 @@ static void stm32_i2c_write_CR1(stm32I2c *s, uint16_t value)
         s->I2C_SR2 = 0;
         s->I2C_CCR = 0;
         s->I2C_TRISE = 0;
+        stm32_i2c_update_bit_time_ns(s);
         s->rx_buff_valid = 0;
+        s->clrseq = 0;
         s->needstop = 0;
-        m_arena->stm32I2cRxReady[s->number] = 0;
-        m_arena->stm32I2cAckReady[s->number] = 0;
+        m_arena->i2cRxReady[s->number] = 0;
         writeReg((s->iomem.addr & 0x000fffff) + I2C_CR1_OFFSET, 0);
         stm32_i2c_update_irq(s);
         return;
@@ -435,27 +515,32 @@ static void stm32_i2c_write_CR1(stm32I2c *s, uint16_t value)
     if (!enabled) {
         timer_del(&s->event_timer);
         s->pending_op = I2C_OP_NONE;
+        s->state_wait_retries = 0;
+        s->expected_read = false;
+        s->expected_ack = false;
         s->I2C_SR1 = 0;
         s->I2C_SR2 = 0;
+        s->clrseq = 0;
         s->needstop = 0;
         s->rx_buff_valid = 0;
-        m_arena->stm32I2cRxReady[s->number] = 0;
-        m_arena->stm32I2cAckReady[s->number] = 0;
+        m_arena->i2cRxReady[s->number] = 0;
     }
 
-    writeReg((s->iomem.addr & 0x000fffff) + I2C_CR1_OFFSET,
-             newCR1 & ~STOP_bit);
+    writeReg((s->iomem.addr & 0x000fffff) + I2C_CR1_OFFSET, newCR1 & ~STOP_bit);
 
     if (enabled && start) {
         s->I2C_SR1 &= ~(SB_bit | ADDR_bit | TxE_bit | BTF_bit);
-        stm32_i2c_schedule(s, I2C_OP_START, 1);
+        stm32_i2c_schedule(s, I2C_OP_START, 0, false);
     }
     if (enabled && stop) {
         s->needstop = 1;
-        if (s->pending_op == I2C_OP_NONE &&
-            !stm32_i2c_waiting_for_receiver_address(s)) {
-            stm32_i2c_start_stop(s);
-        }
+        bool waiting_for_address = stm32_i2c_waiting_for_receiver_address(s);
+        bool dispatch_stop = s->pending_op == I2C_OP_NONE && !waiting_for_address;
+        //printf("%llu - Qemu: stm32_i2c_write_CR1 STOP request pending_op=%d needstop=%d waiting_for_receiver_address=%d dispatch=%d SR1=0x%04x SR2=0x%04x\n",
+        //       (unsigned long long)getQemu_ns(), s->pending_op, s->needstop,
+        //       waiting_for_address, dispatch_stop, (unsigned)s->I2C_SR1,
+        //       (unsigned)s->I2C_SR2);
+        if (dispatch_stop) stm32_i2c_start_stop(s);
     }
     if (enabled && (s->I2C_SR2 & MSL_bit) &&
         !(s->I2C_SR2 & TRA_bit) && (s->I2C_CR1 & ACK_bit) &&
@@ -470,6 +555,7 @@ static void stm32_i2c_write_CR1(stm32I2c *s, uint16_t value)
 static void stm32_i2c_write_CR2(stm32I2c *s, uint16_t value)
 {
     s->I2C_CR2 = value & I2C_CR2_WRITABLE_MASK;
+    stm32_i2c_update_bit_time_ns(s);
     writeReg((s->iomem.addr & 0x000fffff) + I2C_CR2_OFFSET, s->I2C_CR2);
     stm32_i2c_update_irq(s);
 }
@@ -478,6 +564,13 @@ static void stm32_i2c_write_DR(stm32I2c *s, uint16_t value)
 {
     s->I2C_DR = value & 0xff;
 
+    /* A DR write ends the SR flag-read episode (e.g. Master_SB handing over
+       to the ADDR episode). Without this, a stale clrseq latched by an SR1
+       read in a previous IRQ episode would let the next episode's entry SR2
+       read (HAL EV handler reads SR2 first) clear ADDR prematurely. On real
+       HW only an ordered SR1-then-SR2 sequence clears ADDR. */
+    s->clrseq = 0;
+
     if (!(s->I2C_CR1 & PE_bit) || s->pending_op != I2C_OP_NONE) {
         return;
     }
@@ -485,20 +578,16 @@ static void stm32_i2c_write_DR(stm32I2c *s, uint16_t value)
     if (s->I2C_SR1 & SB_bit) {
         s->I2C_SR1 &= ~SB_bit;
         s->I2C_SR1 &= ~(ADDR_bit | TxE_bit | BTF_bit);
-        if (s->I2C_DR & 1) {
-            s->I2C_SR2 &= ~TRA_bit;
-        } else {
-            s->I2C_SR2 |= TRA_bit;
-        }
-        m_arena->stm32I2cAckReady[s->number] = 0;
-        writeReg((s->iomem.addr & 0x000fffff) + I2C_DR_OFFSET,
-                 s->I2C_DR | I2C_BRIDGE_ADDRESS);
-        stm32_i2c_schedule(s, I2C_OP_ADDRESS, 9);
-    } else if ((s->I2C_SR2 & (MSL_bit | TRA_bit)) == (MSL_bit | TRA_bit)) {
+        if (s->I2C_DR & 1) s->I2C_SR2 &= ~TRA_bit;
+        else               s->I2C_SR2 |= TRA_bit;
+
+        writeReg((s->iomem.addr & 0x000fffff) + I2C_DR_OFFSET, s->I2C_DR | I2C_BRIDGE_ADDRESS);
+        stm32_i2c_schedule(s, I2C_OP_ADDRESS, 9, false);
+    }
+    else if ((s->I2C_SR2 & (MSL_bit | TRA_bit)) == (MSL_bit | TRA_bit)) {
         s->I2C_SR1 &= ~(TxE_bit | BTF_bit);
-        m_arena->stm32I2cAckReady[s->number] = 0;
         writeReg((s->iomem.addr & 0x000fffff) + I2C_DR_OFFSET, s->I2C_DR);
-        stm32_i2c_schedule(s, I2C_OP_TRANSMIT, 9);
+        stm32_i2c_schedule(s, I2C_OP_TRANSMIT, 9, false);
     }
 
     stm32_i2c_update_irq(s);
@@ -509,40 +598,22 @@ static void stm32_i2c_write(void *arg, hwaddr offset, uint64_t data, unsigned si
     stm32I2c *s = arg;
     uint16_t value = data;
 
-    DPRINTF("%s %s: offset 0x" HWADDR_FMT_plx ", data: 0x%" PRIx64 ", size:%u\n",
-            __func__, s->busdev.parent_obj.id, offset, data, size);
-
     switch (offset) {
-    case I2C_CR1_OFFSET:
-        stm32_i2c_write_CR1(s, value);
-        break;
-    case I2C_CR2_OFFSET:
-        stm32_i2c_write_CR2(s, value);
-        break;
-    case I2C_OAR1_OFFSET:
-        s->I2C_OAR1 = value & 0x83ff;
-        break;
-    case I2C_OAR2_OFFSET:
-        s->I2C_OAR2 = value & 0x00ff;
-        break;
-    case I2C_DR_OFFSET:
-        stm32_i2c_write_DR(s, value);
-        break;
+    case I2C_CR1_OFFSET: stm32_i2c_write_CR1(s, value); break;
+    case I2C_CR2_OFFSET: stm32_i2c_write_CR2(s, value); break;
+    case I2C_OAR1_OFFSET: s->I2C_OAR1 = value & 0x83ff; break;
+    case I2C_OAR2_OFFSET: s->I2C_OAR2 = value & 0x00ff; break;
+    case I2C_DR_OFFSET: stm32_i2c_write_DR(s, value);   break;
     case I2C_SR1_OFFSET:
-        s->I2C_SR1 &= value | (uint16_t)~I2C_SR1_ERROR_MASK;
-        break;
+        s->I2C_SR1 &= value | ~I2C_SR1_ERROR_MASK; break;
     case I2C_CCR_OFFSET:
         s->I2C_CCR = value & I2C_CCR_WRITABLE_MASK;
+        stm32_i2c_update_bit_time_ns(s);
         writeReg((s->iomem.addr & 0x000fffff) + I2C_CCR_OFFSET, s->I2C_CCR);
         break;
-    case I2C_TRISE_OFFSET:
-        s->I2C_TRISE = value & 0x3f;
-        break;
-    case I2C_SR2_OFFSET:
-        /* Read-only register. */
-        break;
-    default:
-        break;
+    case I2C_TRISE_OFFSET: s->I2C_TRISE = value & 0x3f; break;
+    case I2C_SR2_OFFSET: /* Read-only register. */      break;
+    default:                                            break;
     }
     stm32_i2c_update_irq(s);
 }
@@ -568,13 +639,15 @@ static void stm32_i2c_reset(DeviceState *dev)
     s->I2C_SR2 = 0;
     s->I2C_CCR = 0;
     s->I2C_TRISE = 0;
+    stm32_i2c_update_bit_time_ns(s);
     s->clrseq = 0;
     s->needstop = 0;
-    s->rxWaitCount = 0;
     s->pending_op = I2C_OP_NONE;
+    s->state_wait_retries = 0;
+    s->expected_read = false;
+    s->expected_ack = false;
     s->rx_buff_valid = 0;
-    m_arena->stm32I2cRxReady[s->number] = 0;
-    m_arena->stm32I2cAckReady[s->number] = 0;
+    m_arena->i2cRxReady[s->number] = 0;
     stm32_i2c_update_irq(s);
 }
 
@@ -588,6 +661,7 @@ static void stm32_i2c_init(Object *obj)
     sysbus_init_irq(sbd, &s->evt_irq);
     sysbus_init_irq(sbd, &s->err_irq);
     timer_init_ns(&s->event_timer, QEMU_CLOCK_VIRTUAL, stm32_i2c_event, s);
+    stm32_i2c_update_bit_time_ns(s);
 }
 
 void stm32_i2c_set_number( stm32I2c *i2c, int i2c_num ) {

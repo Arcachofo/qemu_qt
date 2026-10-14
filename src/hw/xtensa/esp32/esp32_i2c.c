@@ -4,12 +4,47 @@
 #include "qemu/error-report.h"
 #include "esp32_i2c.h"
 #include "hw/irq.h"
+#include "hw/i2c/avrtwicodes.h"
 
 #include "system/simuliface.h"
 #include "hw/xtensa/esp32/esp32.h"
 
-#define ESP32_I2C_READ_RETRIES 16
+#define ESP32_I2C_STATE_RETRY_LIMIT 1000
+#define ESP32_I2C_STATE_RETRY_NS    1000
 
+static bool esp32_i2c_event_retry(Esp32I2CState *s)
+{
+    if (s->stateWaitRetries < ESP32_I2C_STATE_RETRY_LIMIT) {
+        s->stateWaitRetries++;
+        timer_mod_ns(&s->event_timer,
+                     getQemu_ns() + ESP32_I2C_STATE_RETRY_NS);
+        return true;
+    }
+    return false;
+}
+
+static uint64_t esp32_i2c_read_twi_state(Esp32I2CState *s)
+{
+    return readReg((s->iomem.addr & 0x000FFFFF) + A_I2C_STATUS);
+}
+
+static bool esp32_i2c_write_state_ack(uint64_t state, bool *acknowledged)
+{
+    switch (state) {
+    case TWI_MTX_ADR_ACK:
+    case TWI_MRX_ADR_ACK:
+    case TWI_MTX_DATA_ACK:
+        *acknowledged = true;
+        return true;
+    case TWI_MTX_ADR_NACK:
+    case TWI_MRX_ADR_NACK:
+    case TWI_MTX_DATA_NACK:
+        *acknowledged = false;
+        return true;
+    default:
+        return false;
+    }
+}
 
 static void esp32_i2c_update_irq(Esp32I2CState * s)
 {
@@ -74,6 +109,7 @@ static void esp32_i2c_do_transaction( void* opaque )
         }
         uint8_t data = fifo8_peek( &s->tx_fifo );
         //printf("Qemu: esp32_i2c CMD write %i %i\n", s->bytesTx, data ); fflush( stdout );
+        s->stateWaitRetries = 0;
         writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, (cmd & ~0xFF) | data);
         s->int_raw_reg |= 1<<6;          // I2C_BYTE_TRANS
         time += (19*s->period_ns)/2;
@@ -93,11 +129,10 @@ static void esp32_i2c_do_transaction( void* opaque )
             }
         }
 
-        // Clear the previous completion before asking the pin-level bridge
-        // to clock one byte.  The bridge sets this flag when its byte callback
-        // fires; the virtual timer below then transfers that byte into RXFIFO.
-        m_arena->i2cRxReady = 0;
-        s->rxWaitCount = 0;
+        // The TWI state signals transfer completion; this flag protects the
+        // received payload until the bridge has published the byte itself.
+        m_arena->i2cRxReady[s->number] = 0;
+        s->stateWaitRetries = 0;
         writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, cmd );
         s->int_raw_reg |= 1<<6;          // I2C_BYTE_TRANS
         time = (19*s->period_ns)/2;
@@ -106,6 +141,7 @@ static void esp32_i2c_do_transaction( void* opaque )
     case I2C_OPCODE_STOP:
     {
         //printf("Qemu: esp32_i2c CMD stop \n" ); fflush( stdout );
+        s->stateWaitRetries = 0;
         writeReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_CMD, cmd );
         time = (6*s->period_ns)/2;
     }break;
@@ -130,17 +166,17 @@ static void esp32_i2c_do_transaction( void* opaque )
 static void esp32_i2c_event( void* opaque ) // Timer event
 {
     Esp32I2CState* s = Esp32_I2C(opaque);
-
-    uint8_t ackT = 0;
-    uint8_t ackR = 0;
+    uint64_t state = TWI_NO_STATE;
+    if (s->lastOpcode == I2C_OPCODE_WRITE ||
+        s->lastOpcode == I2C_OPCODE_READ ||
+        s->lastOpcode == I2C_OPCODE_STOP) {
+        state = esp32_i2c_read_twi_state(s);
+    }
 
     //printf("Qemu: I2C event opcode=%u idx=%u bytesTx=%u txUsed=%u time=%lu\n",
     //       (unsigned)s->lastOpcode, (unsigned)s->lastCMD, (unsigned)s->bytesTx,
     //       (unsigned)fifo8_num_used(&s->tx_fifo), getQemu_ns());
     //fflush(stdout);
-
-    /// uint64_t status = readReg( (s->iomem.addr & 0x000FFFFF)+A_I2C_STATUS );
-    /// TODO: get ACK from status
 
     switch( s->lastOpcode )
     {
@@ -150,6 +186,18 @@ static void esp32_i2c_event( void* opaque ) // Timer event
 
     case I2C_OPCODE_WRITE:
     {
+        bool acknowledged = false;
+        bool timed_out = false;
+        if (!esp32_i2c_write_state_ack(state, &acknowledged)) {
+            if (esp32_i2c_event_retry(s)) {
+                return;
+            }
+            error_report("esp32_i2c: timed out waiting for SimulIDE WRITE state (0x%02" PRIx64 ")",
+                         state);
+            timed_out = true;
+        }
+        s->stateWaitRetries = 0;
+
         fifo8_pop( &s->tx_fifo );
         s->bytesTx--;
         //printf("Qemu: I2C WRITE complete idx=%u sent=0x%02x bytesTx=%u txUsed=%u\n",
@@ -160,59 +208,73 @@ static void esp32_i2c_event( void* opaque ) // Timer event
         s->int_raw_reg &= ~(1<<6);            // Clear I2C_BYTE_TRANS
 
         s->sr_reg &= ~1;
-        s->sr_reg |= ackT;                    // I2C_ACK_REC
+        s->sr_reg |= !acknowledged;            // I2C_ACK_REC is the sampled ACK bit (ACK=0)
 
         bool ackERR = false;
         uint32_t cmd = s->cmd_reg[s->lastCMD];
 
-        if( cmd & 1<<8 )                      // ACK_CHECK_EN
+        if( FIELD_EX32(cmd, I2C_CMD, ACK_CHECK_EN) )
         {
-            bool ackEXP = (cmd & 1<<9) == 0;  // ACK_EXP
-            ackERR = !ackEXP;
+            bool ackExpected = FIELD_EX32(cmd, I2C_CMD, ACK_EXP) == 0;
+            ackERR = acknowledged != ackExpected;
         }
 
-        if( ackERR ){
+        if (timed_out || ackERR) {
             s->int_raw_reg |= 1<<10;          // Set ACK_ERR
 
             //printf("Qemu: esp32_i2c_event ackERR\n"); fflush( stdout );
             //return;
         }
         else s->int_raw_reg &= ~(1<<10);      // Clear ACK_ERR
+        esp32_i2c_update_irq(s);
     }break;
 
     case I2C_OPCODE_READ:
     {
-        if( !m_arena->i2cRxReady )
-        {
-            if( s->rxWaitCount++ < ESP32_I2C_READ_RETRIES )
-            {
-                uint64_t retry_ns = s->period_ns ? s->period_ns : 1;
-                timer_mod_ns( &s->event_timer, getQemu_ns() + retry_ns );
+        bool received = state == TWI_MRX_DATA_ACK || state == TWI_MRX_DATA_NACK;
+        if (!received || !m_arena->i2cRxReady[s->number]) {
+            if (esp32_i2c_event_retry(s)) {
                 return;
             }
 
-            error_report("esp32_i2c: timed out waiting for SimulIDE READ byte");
+            error_report("esp32_i2c: timed out waiting for SimulIDE READ state/data (state=0x%02" PRIx64 ")",
+                         state);
             // Keep the controller progressing after a bridge timeout, using
             // the bus-idle value so firmware sees a deterministic failed read.
+            s->int_raw_reg |= 1<<10;          // ACK_ERR also reports bridge timeout
+            m_arena->i2cRxReady[s->number] = 0;
             if( fifo8_num_free( &s->rx_fifo ) ) fifo8_push( &s->rx_fifo, 0xff );
+            esp32_i2c_update_irq(s);
         }
         else
         {
-            uint8_t data = m_arena->i2cRxData;
-            m_arena->i2cRxReady = 0;
+            uint8_t data = m_arena->i2cRxData[s->number];
+            m_arena->i2cRxReady[s->number] = 0;
             if( fifo8_num_free( &s->rx_fifo ) ) fifo8_push( &s->rx_fifo, data );
             else error_report("esp32_i2c: RX FIFO overflow");
         }
 
         s->int_raw_reg &= ~(1<<6);       // Clear I2C_BYTE_TRANS
         s->bytesRx--;
-        s->rxWaitCount = 0;
+        s->stateWaitRetries = 0;
     }break;
 
     case I2C_OPCODE_STOP:
     {
-        s->int_raw_reg |= 1<<7;            // TRANS_COMPLETE
-        s->sr_reg      &= ~(1<<4);         // Clear I2C_BUS_BUSY
+        if (state != TWI_NO_STATE) {
+            if (esp32_i2c_event_retry(s)) {
+                return;
+            }
+
+            error_report("esp32_i2c: timed out waiting for SimulIDE STOP state (0x%02" PRIx64 ")",
+                         state);
+            s->int_raw_reg |= 1<<10;          // ACK_ERR reports bridge timeout
+        } else {
+            s->sr_reg &= ~(1<<4);             // Clear I2C_BUS_BUSY on confirmed STOP
+        }
+
+        s->stateWaitRetries = 0;
+        s->int_raw_reg |= 1<<7;              // TRANS_COMPLETE
         s->cmd_reg[s->lastCMD] = FIELD_DP32(s->cmd_reg[s->lastCMD], I2C_CMD, DONE, 1);
         //printf("Qemu: I2C STOP completes command sequence at idx=%u\n", (unsigned)s->lastCMD);
         //fflush(stdout);
@@ -453,7 +515,7 @@ static void esp32_i2c_reset(DeviceState * dev)
     s->trans_ongoing = false;
     s->bytesTx = 0;
     s->bytesRx = 0;
-    s->rxWaitCount = 0;
+    s->stateWaitRetries = 0;
     s->ctr_reg = 0;
     s->timeout_reg = 0;
     s->int_ena_reg = 0;

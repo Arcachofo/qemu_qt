@@ -24,7 +24,7 @@ import sys
 import tempfile
 from multiprocessing import shared_memory
 
-ARENA_SIZE = 88  # sizeof(qemuArena_t): 9*u64 + s64 + double
+ARENA_SIZE = 120  # sizeof(qemuArena_t): base fields plus RX data/ready arrays
 
 # Minimal Thumb firmware: SP + Reset vector, then `b .` (0xE7FE) loop.
 FW = struct.pack("<II", 0x20005000, 0x08000009) + bytes.fromhex("fee7")

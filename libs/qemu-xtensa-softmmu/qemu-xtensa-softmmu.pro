@@ -23,6 +23,7 @@ contains(CONFIG, esp32_spi_debug) {
     DEFINES += ESP32_SPI_DEBUG
 }
 
+
 INCLUDEPATH += \
     $$PWD/../../src/build \
     $$PWD/../../src/build/.. \
