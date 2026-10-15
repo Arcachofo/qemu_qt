@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <inttypes.h>
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -175,6 +176,7 @@ uint64_t readReg( uint64_t addr )
 void writeReg( uint64_t addr, uint64_t value )
 {
     //printf("Qemu: writeReg\n"); fflush( stdout );
+
     waitForSynch();
     m_arena->regAddr    = addr;
     m_arena->regData    = value;

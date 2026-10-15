@@ -71,7 +71,6 @@
 
 static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel);
 
-
 struct Stm32Dac {
     /* Inherited */
     SysBusDevice busdev;
@@ -318,7 +317,6 @@ static void stm32_dac_conv_DACC1(void *opaque)
    //       just writing to a file *in the current directory* is a quick hack that's not production-ready.
 
    // TODO: factor this with stm32_dav_conv_DACC2
-   printf("DAC1output:%d\n",(s->Vref*(s->DAC_DOR1 & 0xfff))/4095);
    stm32_dac_publish_output(s, 1);
    /*
    FILE* fichier=fopen("DAC_OUT_PUT1.txt", "a");
@@ -338,7 +336,6 @@ static void stm32_dac_conv_DACC2(void *opaque)
    //       just writing to a file *in the current directory* is a quick hack that's not production-ready.
 
    // TODO: factor this with stm32_dav_conv_DACC1
-   printf("DAC2output:%d\n",(s->Vref*(s->DAC_DOR2 & 0xfff))/4095);
    stm32_dac_publish_output(s, 2);
    /*
    FILE* fichier=fopen("DAC_OUT_PUT2.txt", "a");
@@ -362,7 +359,8 @@ static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel)
 
     uint32_t millivolts = (s->Vref * code) / 4095;
     uint64_t output = millivolts;
-    if (extract32(s->DAC_CR, enable_bit, 1)) {
+    bool enabled = extract32(s->DAC_CR, enable_bit, 1);
+    if (enabled) {
         output |= SIM_STM32_DAC_OUTPUT_ENABLED;
     }
 

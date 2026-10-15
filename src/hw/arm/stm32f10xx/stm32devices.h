@@ -8,7 +8,7 @@
  */
 
 #include <stdint.h>
-//#include <stdio.h>
+#include <stdio.h>
 
 #ifndef STM32_DEVICES_H
 #define STM32_DEVICES_H
@@ -20,6 +20,7 @@ typedef struct STM32Periph{
     uint8_t spi;
     uint8_t timer;
     uint8_t adc;
+    uint8_t dac;  // One means this model includes the DAC peripheral.
 } STM32Periph_t;
 
 typedef struct STM32Model{
@@ -31,22 +32,23 @@ typedef struct STM32Model{
     uint8_t i2cN;
     uint8_t spiN;
     uint8_t timerM;
-    uint8_t adcSize;
+    uint8_t adcN;
+    uint8_t dacN;  // One means this model includes the DAC peripheral.
 } STM32Model_t;
 
-STM32Periph_t stm32f101x46  = { .gpio=4, .uart=2, .i2c=1, .spi=1, .timer=0b00000110, .adc=1 };
-STM32Periph_t stm32f101x8b  = { .gpio=5, .uart=3, .i2c=2, .spi=2, .timer=0b00001110, .adc=1 };
-STM32Periph_t stm32f101xcde = { .gpio=7, .uart=5, .i2c=2, .spi=3, .timer=0b01111110, .adc=1 };
+STM32Periph_t stm32f101x46  = { .gpio=4, .uart=2, .i2c=1, .spi=1, .timer=0b00000110, .adc=1, .dac=0 };
+STM32Periph_t stm32f101x8b  = { .gpio=5, .uart=3, .i2c=2, .spi=2, .timer=0b00001110, .adc=1, .dac=0 };
+STM32Periph_t stm32f101xcde = { .gpio=7, .uart=5, .i2c=2, .spi=3, .timer=0b01111110, .adc=1, .dac=1 };
 
-STM32Periph_t stm32f103x46  = { .gpio=4, .uart=2, .i2c=1, .spi=1, .timer=0b00000111, .adc=2 };
-STM32Periph_t stm32f103x8b  = { .gpio=5, .uart=3, .i2c=2, .spi=2, .timer=0b00001111, .adc=2 };
-STM32Periph_t stm32f103xcde = { .gpio=7, .uart=5, .i2c=2, .spi=3, .timer=0b11111111, .adc=3 };
+STM32Periph_t stm32f103x46  = { .gpio=4, .uart=2, .i2c=1, .spi=1, .timer=0b00000111, .adc=2, .dac=0 };
+STM32Periph_t stm32f103x8b  = { .gpio=5, .uart=3, .i2c=2, .spi=2, .timer=0b00001111, .adc=2, .dac=0 };
+STM32Periph_t stm32f103xcde = { .gpio=7, .uart=5, .i2c=2, .spi=3, .timer=0b11111111, .adc=3, .dac=1 };
 
 // T=0, C=1, R=2, V=3, Z=4
 
 static STM32Model_t stm32_get_model( uint32_t id )
 {
-    //printf("stm32_get_model %i\n", id); fflush( stdout );
+
     uint32_t oscFreq ;
     uint16_t flashSize;
     uint8_t  ramSize;
@@ -54,11 +56,13 @@ static STM32Model_t stm32_get_model( uint32_t id )
 
     uint8_t family = (id & 0xFF0000) >> 16;
     uint8_t variant = id & 0x0000FF;
+    //printf("Qemu:   stm32_get_model %i family: %i variant: %i\n", id, family, variant ); fflush( stdout );
+
     switch( family )
     {
         case 1: // F101
         {
-            oscFreq = 4500000; break;
+            oscFreq = 4500000;
             switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
             {
             case 0: flashSize =  16; ramSize =  6; periph = stm32f101x46;  break; // 4
@@ -74,7 +78,7 @@ static STM32Model_t stm32_get_model( uint32_t id )
         }break;
         case 2: // F102
         {
-            oscFreq = 6000000; break;
+            oscFreq = 6000000;
             switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
             {
             case 0: flashSize =  16; ramSize =  6; periph = stm32f101x46;  break; // 4
@@ -87,7 +91,7 @@ static STM32Model_t stm32_get_model( uint32_t id )
         }break;
         case 3: // F103
         {
-            oscFreq = 8000000; break;
+            oscFreq = 8000000;
             switch( variant ) // 4=0, 6=1, 8=2, B=3, C=4, D=5, E=6, F=7, G=8
             {
             case 0: flashSize =  16; ramSize =  6; periph = stm32f103x46;  break; // 4
@@ -106,8 +110,18 @@ static STM32Model_t stm32_get_model( uint32_t id )
     }
 
 
-    STM32Model_t model = { oscFreq, flashSize*1024, ramSize*1024, periph.gpio, periph.uart
-                          , periph.i2c, periph.spi, periph.timer, periph.adc };
+    STM32Model_t model = {
+        .oscFreq   = oscFreq,
+        .flashSize = flashSize * 1024,
+        .ramSize   = ramSize * 1024,
+        .gpioN     = periph.gpio,
+        .uartN     = periph.uart,
+        .i2cN      = periph.i2c,
+        .spiN      = periph.spi,
+        .timerM    = periph.timer,
+        .adcN      = periph.adc,
+        .dacN      = periph.dac,
+    };
     return model;
 }
 #endif /* STM32_DEVICES_H */

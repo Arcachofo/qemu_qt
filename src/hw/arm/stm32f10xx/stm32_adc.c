@@ -605,6 +605,13 @@ struct Stm32Adc {
     Stm32Gpio **stm32_gpio;
     uint64_t ns_per_sample[8]; /*8 possibility of numbers cycles for each conversion
                                 (recover from: time register 1 (SMPR1),time register 2 (SMPR2))*/
+    uint32_t adc_clock_freq;
+    bool adc_clock_active;
+    bool zero_clock_warned;
+    uint64_t conv_timer_remaining_cycles;
+    uint64_t conv_timer_cont_remaining_cycles;
+    bool conv_timer_paused;
+    bool conv_timer_cont_paused;
 
     /* Register Values */
     uint32_t
@@ -649,12 +656,14 @@ struct Stm32Adc {
 };
 /* functions added to adc*/
 //static void stm32_ADC_GPIO_check(Stm32Adc *s,int channel);
-static void stm32_ADC_update_ns_per_sample(Stm32Adc* s);
+static void     stm32_ADC_update_ns_per_sample(Stm32Adc* s, uint32_t clk_freq);
+static void     stm32_adc_pause_timers(Stm32Adc* s, uint32_t clk_freq);
+static void     stm32_adc_resume_timers(Stm32Adc* s, uint32_t clk_freq);
 static uint64_t stm32_ADC_get_nbr_cycle_per_sample( Stm32Adc* s, uint8_t channel );
-static uint8_t stm32_ADC_get_channel_number( Stm32Adc* s, uint8_t convert_number );
-static void stm32_ADC_SR_write(Stm32Adc *s, uint32_t new_value);
-static void stm32_ADC_SQR1_write(Stm32Adc *s,uint32_t new_value);
-static void stm32_ADC_CR2_write(Stm32Adc *s,uint32_t new_value);
+static uint8_t  stm32_ADC_get_channel_number( Stm32Adc* s, uint8_t convert_number );
+static void     stm32_ADC_SR_write(Stm32Adc *s, uint32_t new_value);
+static void     stm32_ADC_SQR1_write(Stm32Adc *s,uint32_t new_value);
+static void     stm32_ADC_CR2_write(Stm32Adc *s,uint32_t new_value);
 static uint32_t stm32_ADC_DR_read(Stm32Adc *s);
 
 /* functions modified in adc*/
@@ -669,9 +678,54 @@ static void stm32_adc_reset(DeviceState *dev);
 static void stm32_adc_clk_irq_handler(void *opaque, int n, int level)
 {
     Stm32Adc *s = (Stm32Adc *)opaque;
+    bool was_active = s->adc_clock_active;
+    bool had_paused_timer;
+    bool gate_enabled;
+    uint32_t clk_freq;
     assert(n == 0);
+    (void)level;
 
-    if(level) stm32_ADC_update_ns_per_sample(s); /* Only update the ns per sample if the IRQ is being set. */
+    /* The clock-tree IRQ is a change notification, not the enabled state. */
+    gate_enabled = stm32_rcc_check_periph_clk( s->stm32_rcc, s->periph );
+    clk_freq = stm32_rcc_get_periph_freq( s->stm32_rcc, s->periph );
+
+    if( !gate_enabled || !clk_freq )
+    {
+        if( was_active ) stm32_adc_pause_timers( s, s->adc_clock_freq );
+        s->adc_clock_active = false;
+        s->adc_clock_freq = 0;
+
+        if( gate_enabled && !clk_freq && !s->zero_clock_warned )
+        {
+            fprintf( stderr, "stm32_adc: ADC%u clock enabled with zero frequency\n",
+                     (unsigned)(s->periph - STM32_ADC1 + 1) );
+            s->zero_clock_warned = true;
+        }
+        else if( !gate_enabled ) s->zero_clock_warned = false;
+        return;
+    }
+
+    s->zero_clock_warned = false;
+    if( was_active && s->adc_clock_freq == clk_freq ) return;
+
+    if( was_active ) stm32_adc_pause_timers( s, s->adc_clock_freq );
+    had_paused_timer = s->conv_timer_paused || s->conv_timer_cont_paused;
+    s->adc_clock_freq = clk_freq;
+    stm32_ADC_update_ns_per_sample( s, clk_freq );
+    s->adc_clock_active = true;
+    stm32_adc_resume_timers( s, clk_freq );
+
+    if( !was_active && !had_paused_timer )
+    {
+        if( s->conv_continuous && (s->ADC_CR2 & ADC_CR2_ADON) )
+        {
+            uint64_t now = qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL );
+            uint64_t delay = stm32_ADC_get_nbr_cycle_per_sample(
+                s, stm32_ADC_get_channel_number( s, 1 ) );
+            timer_mod( s->conv_timer_cont, now + delay );
+        }
+        else if( s->ADC_CR2 & ADC_CR2_SWSTART ) stm32_adc_start_conv( s );
+    }
 }
 
 // Routine which updates the ADC IRQ.
@@ -701,6 +755,8 @@ static void stm32_adc_conv_complete(Stm32Adc *s)
 
 static void stm32_adc_start_conv( Stm32Adc* s )
 {
+    if( !s->adc_clock_active ) return;
+
     uint64_t curr_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint8_t channel = stm32_ADC_get_channel_number( s, 1 );
 
@@ -714,14 +770,18 @@ static void stm32_adc_start_conv( Stm32Adc* s )
         s->ADC_DR = (s->Vref=rand()%(s->Vdda-2400+1) + 2400); //Vref [2400 Vdda] mv
     }
     else{
-        s->ADC_DR = readReg( SIM_STM32_ADC_SAMPLE_BASE + channel ) & 0x0FFF;
+        hwaddr sample_addr = (s->iomem.addr & 0x000FFFFF) + channel;
+        s->ADC_DR = readReg( sample_addr ) & 0x0FFF;
     }
     s->ADC_SR  &= ~ADC_SR_EOC;
     s->ADC_CR2 &= ~ADC_CR2_SWSTART;
 
     // calls conv_complete when expires
     if( s->conv_continuous == false )
+    {
+        s->converting = true;
         timer_mod( s->conv_timer, curr_time + stm32_ADC_get_nbr_cycle_per_sample( s, channel ) );
+    }
 
     stm32_ADC_update_irq(s); //(SR_EOC=0) require interrupt update
 }
@@ -731,6 +791,8 @@ static void stm32_adc_start_conv( Stm32Adc* s )
 static void stm32_adc_conv_timer_expire( void *opaque )
 {
     Stm32Adc *s = (Stm32Adc *)opaque;
+    if( !s->adc_clock_active ) return;
+    s->converting = false;
     stm32_adc_conv_complete(s);
 }
 
@@ -739,6 +801,7 @@ static void stm32_adc_conv_timer_expire_cont( void *opaque ) //Continuous
     uint64_t curr_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     Stm32Adc *s = (Stm32Adc *)opaque;
+    if( !s->adc_clock_active ) return;
 
     stm32_adc_start_conv(s);
     stm32_adc_conv_complete(s);
@@ -822,7 +885,8 @@ static void stm32_ADC_CR2_write(Stm32Adc *s,uint32_t new_value)
       /*stm32_ADC_GPIO_check(s,stm32_ADC_get_channel_number(s,1)); // check GPIO (Mode and config)  ANALOG INTPUT?
       stm32_adc_start_conv(s); // jmf : software conv*/
       s->conv_continuous = true;
-      timer_mod(s->conv_timer_cont,  curr_time + stm32_ADC_get_nbr_cycle_per_sample( s, stm32_ADC_get_channel_number(s,1)) );
+      if( s->adc_clock_active )
+          timer_mod( s->conv_timer_cont, curr_time + stm32_ADC_get_nbr_cycle_per_sample( s, stm32_ADC_get_channel_number(s,1) ) );
     }
     /*
     else if (s->ADC_CR2 & ADC_CR2_ADON) {
@@ -837,8 +901,7 @@ static void stm32_ADC_CR2_write(Stm32Adc *s,uint32_t new_value)
 
 static uint32_t stm32_ADC_DR_read(Stm32Adc *s)
 {
-   /* check ADC Enable */
-   if( !(s->ADC_CR2 & ADC_CR2_ADON) )  hw_error("Attempted to read from ADC_DR while ADC was disabled\n");
+   if( !(s->ADC_CR2 & ADC_CR2_ADON) ) hw_error("Attempted to read from ADC_DR while ADC was disabled\n"); /* check ADC Enable */
 
    if( s->ADC_SR & ADC_SR_EOC ) /* check conversion complete*/
    {
@@ -846,18 +909,20 @@ static uint32_t stm32_ADC_DR_read(Stm32Adc *s)
 
        stm32_ADC_update_irq(s); // (SR_EOC=0) require interrupt update
    }
-   //this is not an error to read the register if EOC is not set.
-   //The bit can be reset before reading the register. This is what is done by cmsis...
-   /*else
-   {
-       stm32_hw_info("Attempted to read ADC_DR while conversion is not complete\n");
-   }*/
    return s->ADC_DR;
 }
 
 static void stm32_adc_reset( DeviceState *dev )
 {
     Stm32Adc *s = STM32_ADC(dev);
+    timer_del( s->conv_timer );
+    timer_del( s->conv_timer_cont );
+    s->converting = false;
+    s->conv_continuous = false;
+    s->conv_timer_paused = false;
+    s->conv_timer_cont_paused = false;
+    s->conv_timer_remaining_cycles = 0;
+    s->conv_timer_cont_remaining_cycles = 0;
     s->ADC_SR    = 0;
     s->ADC_CR1   = 0;
     s->ADC_CR2   = 0;
@@ -885,33 +950,31 @@ static void stm32_adc_reset( DeviceState *dev )
 static uint64_t stm32_adc_read(void *opaque, hwaddr offset, unsigned size)
 {
     Stm32Adc *s = (Stm32Adc *)opaque;
-    int start = (offset & 3) * 8;
-    int length = size * 8;
 
     switch( offset & 0xfffffffc )
     {
-        case oADC_SR : 	return (extract64( s->ADC_SR,  start, length) );
-        case oADC_CR1: 	return extract64( s->ADC_CR1,  start, length);
-        case oADC_CR2: 	return (extract64( s->ADC_CR2, start, length)&~ADC_CR2_RSTCAL&~ADC_CR2_CAL); // jmf : calibration complete
-        case oADC_SMPR1:return extract64( s->ADC_SMPR1,start, length );
-        case oADC_SMPR2:return extract64( s->ADC_SMPR2,start, length );
-        case oADC_JOFR1:return extract64( s->ADC_JOFR1,start, length );
-        case oADC_JOFR2:return extract64( s->ADC_JOFR2,start, length );
-        case oADC_JOFR3:return extract64( s->ADC_JOFR3,start, length );
-        case oADC_JOFR4:return extract64( s->ADC_JOFR4,start, length );
-        case oADC_HTR: 	return extract64( s->ADC_HTR,  start, length );
-        case oADC_LTR : return extract64( s->ADC_LTR,  start, length );
-        case oADC_SQR1: return extract64( s->ADC_SQR1, start, length );
-        case oADC_SQR2: return extract64( s->ADC_SQR2, start, length );
-        case oADC_SQR3: return extract64( s->ADC_SQR3, start, length );
-        case oADC_JSQR: return extract64( s->ADC_JSQR, start, length );
-        case oADC_JDR1: return extract64( s->ADC_JDR1, start, length );
-        case oADC_JDR2: return extract64( s->ADC_JDR2, start, length );
-        case oADC_JDR3: return extract64( s->ADC_JDR3, start, length );
-        case oADC_JDR4: return extract64( s->ADC_JDR4, start, length );
-        case oADC_DR  : return extract64( stm32_ADC_DR_read(s), start, length );
+        case oADC_SR : 	 return s->ADC_SR;
+        case oADC_CR1: 	 return s->ADC_CR1;
+        case oADC_CR2: 	 return s->ADC_CR2 & ~ADC_CR2_RSTCAL&~ADC_CR2_CAL; // jmf : calibration complete
+        case oADC_SMPR1: return s->ADC_SMPR1;
+        case oADC_SMPR2: return s->ADC_SMPR2;
+        case oADC_JOFR1: return s->ADC_JOFR1;
+        case oADC_JOFR2: return s->ADC_JOFR2;
+        case oADC_JOFR3: return s->ADC_JOFR3;
+        case oADC_JOFR4: return s->ADC_JOFR4;
+        case oADC_HTR: 	 return s->ADC_HTR;
+        case oADC_LTR :  return s->ADC_LTR;
+        case oADC_SQR1:  return s->ADC_SQR1;
+        case oADC_SQR2:  return s->ADC_SQR2;
+        case oADC_SQR3:  return s->ADC_SQR3;
+        case oADC_JSQR:  return s->ADC_JSQR;
+        case oADC_JDR1:  return s->ADC_JDR1;
+        case oADC_JDR2:  return s->ADC_JDR2;
+        case oADC_JDR3:  return s->ADC_JDR3;
+        case oADC_JDR4:  return s->ADC_JDR4;
+        case oADC_DR  :  return stm32_ADC_DR_read(s);
         default:
-		    fprintf(stderr, "stm32_adc: unknown read : %lld, size %d\n",(long long)offset,size);
+            fprintf(stderr, "stm32_adc: unknown read : %lld, size %d\n",(long long)offset,size);
             STM32_BAD_REG(offset, size);
             return 0;
     }
@@ -923,22 +986,24 @@ static void stm32_adc_write(void *opaque, hwaddr offset, uint64_t value, unsigne
 
     if( !stm32_rcc_check_periph_clk( s->stm32_rcc, s->periph ) ) return;
 
-    switch (offset & 0xfffffffc) {
-        case oADC_SR :  stm32_ADC_SR_write(s,value);break;
-        case oADC_CR1:  ( s->ADC_CR1=value & 0x00cfffff); stm32_ADC_update_irq(s); break; //write CR1 requiere update interrupts
-        case oADC_CR2:  stm32_ADC_CR2_write(s,value);break;
-        case oADC_SMPR1:( s->ADC_SMPR1=value & 0x00ffffff);break;
-        case oADC_SMPR2:( s->ADC_SMPR2=value & 0x3fffffff);break;
-        case oADC_JOFR1:( s->ADC_JOFR1=value & 0x00000fff);break;
-        case oADC_JOFR2:( s->ADC_JOFR2=value & 0x00000fff);break;
-        case oADC_JOFR3:( s->ADC_JOFR3=value & 0x00000fff);break;
-        case oADC_JOFR4:( s->ADC_JOFR4=value & 0x00000fff);break;
-        case oADC_HTR:  ( s->ADC_HTR  =value & 0x00000fff);break;
-        case oADC_LTR:  ( s->ADC_LTR  =value & 0x00000fff);break;
-	    case oADC_SQR1: stm32_ADC_SQR1_write(s,value);break;
-        case oADC_SQR2: ( s->ADC_SQR2=value & 0x3fffffff);break;
-        case oADC_SQR3: ( s->ADC_SQR3=value & 0x3fffffff);break;
-        case oADC_JSQR: ( s->ADC_JSQR=value & 0x003fffff);break;
+    switch (offset & 0xfffffffc)
+    {
+        case oADC_SR :   stm32_ADC_SR_write(s,value);     break;
+        case oADC_CR1:   s->ADC_CR1=value & 0x00cfffff;
+                         stm32_ADC_update_irq(s);         break; //write CR1 requiere update interrupts
+        case oADC_CR2:   stm32_ADC_CR2_write(s,value);    break;
+        case oADC_SMPR1: s->ADC_SMPR1=value & 0x00ffffff; break;
+        case oADC_SMPR2: s->ADC_SMPR2=value & 0x3fffffff; break;
+        case oADC_JOFR1: s->ADC_JOFR1=value & 0x00000fff; break;
+        case oADC_JOFR2: s->ADC_JOFR2=value & 0x00000fff; break;
+        case oADC_JOFR3: s->ADC_JOFR3=value & 0x00000fff; break;
+        case oADC_JOFR4: s->ADC_JOFR4=value & 0x00000fff; break;
+        case oADC_HTR:   s->ADC_HTR  =value & 0x00000fff; break;
+        case oADC_LTR:   s->ADC_LTR  =value & 0x00000fff; break;
+        case oADC_SQR1:  stm32_ADC_SQR1_write(s,value);   break;
+        case oADC_SQR2:  s->ADC_SQR2=value & 0x3fffffff;  break;
+        case oADC_SQR3:  s->ADC_SQR3=value & 0x3fffffff;  break;
+        case oADC_JSQR:  s->ADC_JSQR=value & 0x003fffff;  break;
 
         default: fprintf(stderr, "stm32_adc: unknown write : %lld, size %d\n",(long long)offset,size);
             STM32_BAD_REG(offset, 2);
@@ -946,31 +1011,66 @@ static void stm32_adc_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     }
 }
 
-void stm32_ADC_update_ns_per_sample( Stm32Adc *s )
+static uint64_t stm32_adc_pause_timer( QEMUTimer *timer, uint32_t clk_freq, bool *paused )
 {
-  uint32_t clk_freq = stm32_rcc_get_periph_freq( s->stm32_rcc, s->periph );
-  //int i;
+    if( !timer_pending( timer ) )
+    {
+        *paused = false;
+        return 0;
+    }
 
-  if( !clk_freq ) //fix start timers with period value 0 that freeze qemu
-  {
-    clk_freq = 8000000L;
-    fprintf(stderr, "stm32_adc update ns_per_sample with clk_freq = 0 !\n");
-  }
+    uint64_t now = qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL );
+    uint64_t expire = timer_expire_time_ns( timer );
+    uint64_t remaining_ns = expire > now ? expire - now : 0;
+    timer_del( timer );
+    *paused = true;
 
-  //if( clk_freq ) //convert cycles to ns
-  //{
-      s->ns_per_sample[0] = (1000000000LL*  1.5)/clk_freq;
-      s->ns_per_sample[1] = (1000000000LL*  7.5)/clk_freq;
-      s->ns_per_sample[2] = (1000000000LL* 13.5)/clk_freq;
-      s->ns_per_sample[3] = (1000000000LL* 28.5)/clk_freq;
-      s->ns_per_sample[4] = (1000000000LL* 41.5)/clk_freq;
-      s->ns_per_sample[5] = (1000000000LL* 55.5)/clk_freq;
-      s->ns_per_sample[6] = (1000000000LL* 71.5)/clk_freq;
-      s->ns_per_sample[7] = (1000000000LL*239.5)/clk_freq;
-  //}
-  //else{
-  //    for( i=0; i<8; i++ ) s->ns_per_sample[i]=0;
-  //}
+    return (remaining_ns * clk_freq + 999999999ULL) / 1000000000ULL;
+}
+
+static void stm32_adc_pause_timers( Stm32Adc *s, uint32_t clk_freq )
+{
+    if( !s->conv_timer_paused )
+        s->conv_timer_remaining_cycles = stm32_adc_pause_timer(
+            s->conv_timer, clk_freq, &s->conv_timer_paused );
+    if( !s->conv_timer_cont_paused )
+        s->conv_timer_cont_remaining_cycles = stm32_adc_pause_timer(
+            s->conv_timer_cont, clk_freq, &s->conv_timer_cont_paused );
+}
+
+static void stm32_adc_resume_timer( QEMUTimer *timer, uint64_t remaining_cycles,
+                                    uint32_t clk_freq, bool *paused )
+{
+    if( !*paused ) return;
+
+    uint64_t delay_ns = (remaining_cycles * 1000000000ULL + clk_freq - 1) / clk_freq;
+    if( !delay_ns ) delay_ns = 1;
+    timer_mod( timer, qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL ) + delay_ns );
+    *paused = false;
+}
+
+static void stm32_adc_resume_timers( Stm32Adc *s, uint32_t clk_freq )
+{
+    stm32_adc_resume_timer( s->conv_timer, s->conv_timer_remaining_cycles,
+                            clk_freq, &s->conv_timer_paused );
+    stm32_adc_resume_timer( s->conv_timer_cont, s->conv_timer_cont_remaining_cycles,
+                            clk_freq, &s->conv_timer_cont_paused );
+    s->conv_timer_remaining_cycles = 0;
+    s->conv_timer_cont_remaining_cycles = 0;
+}
+
+static void stm32_ADC_update_ns_per_sample( Stm32Adc *s, uint32_t clk_freq )
+{
+    if( !clk_freq ) return;
+
+    s->ns_per_sample[0] = (1000000000LL *  1.5) / clk_freq;
+    s->ns_per_sample[1] = (1000000000LL *  7.5) / clk_freq;
+    s->ns_per_sample[2] = (1000000000LL * 13.5) / clk_freq;
+    s->ns_per_sample[3] = (1000000000LL * 28.5) / clk_freq;
+    s->ns_per_sample[4] = (1000000000LL * 41.5) / clk_freq;
+    s->ns_per_sample[5] = (1000000000LL * 55.5) / clk_freq;
+    s->ns_per_sample[6] = (1000000000LL * 71.5) / clk_freq;
+    s->ns_per_sample[7] = (1000000000LL * 239.5) / clk_freq;
 }
 
 static const MemoryRegionOps stm32_adc_ops = {
@@ -987,6 +1087,16 @@ static void stm32_adc_init(Object *obj)
 {
     SysBusDevice *dev= SYS_BUS_DEVICE(obj);
     Stm32Adc *s = STM32_ADC(dev);
+
+    s->adc_clock_freq = 0;
+    s->adc_clock_active = false;
+    s->zero_clock_warned = false;
+    s->conv_timer_remaining_cycles = 0;
+    s->conv_timer_cont_remaining_cycles = 0;
+    s->conv_timer_paused = false;
+    s->conv_timer_cont_paused = false;
+    s->converting = false;
+    s->conv_continuous = false;
 
     memory_region_init_io(&s->iomem, OBJECT(s), &stm32_adc_ops, s, "adc", 0x03ff);
         // jmf : 3FF = length, cf RM0008 p.52

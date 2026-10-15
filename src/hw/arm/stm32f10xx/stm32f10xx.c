@@ -183,7 +183,7 @@ static void create_uart_dev(Object *stm32_container,
 
     char child_name[8];
     DeviceState *uart_dev = qdev_new("stm32-uart");
-    mcu->uart[uart_num-1] = uart_dev;
+    mcu->uart[uart_num-1] = STM32_UART(uart_dev);
 
     QDEV_PROP_SET_PERIPH_T(uart_dev, "periph", periph);
     stm32_uart_set_rcc( STM32_UART(uart_dev), STM32_RCC(rcc_dev) );
@@ -355,6 +355,7 @@ static void stm32_f10xx_init_machine( MachineState *machine )
     clock_set_hz( sysclk, SYSCLK_FRQ );
     mcu->model = stm32_get_model( m_arena->regData ); // 0x030202
     printf("Qemu:   flash %i bytes\n", mcu->model.flashSize );
+    printf("Qemu:   dac %i \n", mcu->model.dacN );
 
     /// STM32Model_t model = stm32_f10xx_get_model( m_arena->regData ); // 0x030202
 
@@ -544,8 +545,9 @@ static void stm32f10xx_soc_realize( DeviceState *dev_soc, Error **errp )
     if( mcu->model.timerM & 1<<7 ) create_timer( stm32_container, STM32_TIM8, 8, rcc_dev, 0x40013400, qdev_get_gpio_in(armv7m, TIM8_UP_TIM13_IRQn), errp);
 
     // ADC
-    create_adc_dev( stm32_container, STM32_ADC1, 1, rcc_dev, mcu->gpio, 0x40012400, 0, errp);
-    create_adc_dev( stm32_container, STM32_ADC2, 2, rcc_dev, mcu->gpio, 0x40012800, 0, errp);
+    if( mcu->model.adcN > 0 ) create_adc_dev( stm32_container, STM32_ADC1, 1, rcc_dev, mcu->gpio, 0x40012400, 0, errp);
+    if( mcu->model.adcN > 1 ) create_adc_dev( stm32_container, STM32_ADC2, 2, rcc_dev, mcu->gpio, 0x40012800, 0, errp);
+    if( mcu->model.adcN > 2 ) create_adc_dev( stm32_container, STM32_ADC3, 3, rcc_dev, mcu->gpio, 0x40013C00, 0, errp);
 
     // RTC
     create_rtc_dev( stm32_container, STM32_RTC, rcc_dev, 0x40002800,
@@ -553,7 +555,7 @@ static void stm32f10xx_soc_realize( DeviceState *dev_soc, Error **errp )
                     qdev_get_gpio_in( exti_dev, 17 ), errp);
 
     // DAC
-    create_dac_dev( stm32_container, STM32_DAC , rcc_dev, mcu->gpio   , 0x40007400, 0, errp);
+    if( mcu->model.dacN ) create_dac_dev( stm32_container, STM32_DAC, rcc_dev, mcu->gpio, 0x40007400, 0, errp );
 
     // IWDG
     DeviceState *iwdg_dev = qdev_new(TYPE_STM32_IWDG);
