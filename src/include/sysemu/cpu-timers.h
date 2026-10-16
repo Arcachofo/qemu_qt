@@ -46,6 +46,9 @@ void icount_update(CPUState *cpu);
 /* get raw icount value */
 int64_t icount_get_raw(void);
 
+/* Return virtual CPU time in nanoseconds, as in upstream QEMU. */
+int64_t icount_get(void);
+
 /* return the virtual CPU time in ns, based on the instruction counter. */
 int64_t icount_get_ns(void);
 

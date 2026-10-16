@@ -7,6 +7,7 @@ SUBDIRS += \
     libs/blockdev \
     libs/chardev \
     libs/common \
+    libs/common-riscv \
     libs/crypto \
     libs/event-loop-base \
     libs/hwcore \
@@ -21,4 +22,8 @@ SUBDIRS += \
     app-arm \
     libs/common-xtensa \
     libs/qemu-xtensa-softmmu \
-    app-xtensa
+    app-xtensa \
+    libs/qemu-riscv32-softmmu \
+    app-riscv32 \
+    libs/qemu-riscv64-softmmu \
+    app-riscv64

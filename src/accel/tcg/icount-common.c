@@ -278,6 +278,11 @@ int64_t icount_get_ns(void)
     return time_ns;
 }
 
+int64_t icount_get(void)
+{
+    return icount_get_ns();
+}
+
 uint64_t icount_get_ps(void)
 {
     //CPUState *cpu = current_cpu;

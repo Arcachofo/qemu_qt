@@ -69,6 +69,8 @@
 #define DAC_CR_EN1_BIT 0
 #define DAC_CR_EN2_BIT 16
 
+#define SIM_STM32_DAC_OUTPUT_ENABLED (1ULL << 32)
+
 static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel);
 
 struct Stm32Dac {
@@ -360,11 +362,9 @@ static void stm32_dac_publish_output(Stm32Dac *s, unsigned channel)
     uint32_t millivolts = (s->Vref * code) / 4095;
     uint64_t output = millivolts;
     bool enabled = extract32(s->DAC_CR, enable_bit, 1);
-    if (enabled) {
-        output |= SIM_STM32_DAC_OUTPUT_ENABLED;
-    }
+    if (enabled) output |= SIM_STM32_DAC_OUTPUT_ENABLED;
 
-    writeReg(SIM_STM32_DAC_OUTPUT_BASE + channel - 1, output);
+    writeReg( (s->iomem.addr & 0x000FFFFF) + channel - 1, output);
 }
 
 
@@ -409,11 +409,9 @@ static uint64_t stm32_dac_read(void *opaque, hwaddr offset, unsigned size)
         return 0;
 }
 
-static void stm32_dac_write(void *opaque, hwaddr offset,
-                       uint64_t value, unsigned size)
+static void stm32_dac_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
-
-      Stm32Dac *s = (Stm32Dac *)opaque;
+    Stm32Dac *s = (Stm32Dac *)opaque;
 
     switch (offset & 0xffffffff) {
 

@@ -738,8 +738,7 @@ static void stm32_ADC_update_irq(Stm32Adc *s)
         ((s->ADC_CR1 >> 7) & (s->ADC_SR >> 2)) |
         ((s->ADC_CR1 >> 6) & (s->ADC_SR >> 0));
 
-    // Only trigger an interrupt if the IRQ level changes.  We probably could
-    // set the level regardless, but we will just check for good measure.
+    // Only trigger an interrupt if the IRQ level changes.
 
     if( (new_irq_level & 1) ^ s->curr_irq_level ) {
         qemu_set_irq( s->irq, new_irq_level );
