@@ -27,7 +27,13 @@
 //#include "trace.h"
 
 #include "system/simuliface.h"
+#ifdef TARGET_RISCV
+/* The ESP32-C3 has its own clock model; use its reset APB clock for the
+ * shared UART register implementation until clock bridging is connected. */
+#define esp32_soc_get_apb_freq() 80000000
+#else
 #include "esp32.h"
+#endif
 
 void esp32_uart_update_irq(ESP32UARTState *s)
 {
@@ -53,7 +59,7 @@ void esp32_uart_update_irq(ESP32UARTState *s)
 }
 
 
-static void esp32_uart_set_rx_timeout(ESP32UARTState *s)
+void esp32_uart_set_rx_timeout(ESP32UARTState *s)
 {
     if (s->rx_tout_ena && fifo8_num_used(&s->rx_fifo) && s->baud_rate) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);

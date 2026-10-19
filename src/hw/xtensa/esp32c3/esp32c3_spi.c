@@ -127,11 +127,11 @@ static void esp32c3_spi_txrx_buffer(ESP32C3SpiState *s,
     int bytes = MAX(tx_bytes, rx_bytes);
     for (int i = 0; i < bytes; ++i) {
         uint8_t byte = 0;
-        if (byte < tx_bytes) {
+        if (i < tx_bytes) {
             memcpy(&byte, tx + i, 1);
         }
         uint32_t res = ssi_transfer(s->spi, byte);
-        if (byte < rx_bytes) {
+        if (i < rx_bytes) {
             memcpy(rx + i, &res, 1);
         }
     }
@@ -154,6 +154,15 @@ static void esp32c3_spi_perform_transaction(ESP32C3SpiState *s, ESP32C3SpiTransa
             xts_aes_class->read_ciphertext(s->xts_aes, t->data, &(t->tx_bytes), &(t->addr), &(t->addr_bytes));
         }
     }
+    if (t->cmd_bytes > 4 || t->addr_bytes > 4 ||
+        t->tx_bytes > ESP32C3_SPI_BUF_WORDS * sizeof(uint32_t) ||
+        t->rx_bytes > ESP32C3_SPI_BUF_WORDS * sizeof(uint32_t) ||
+        t->dummy_bytes > 32 ||
+        ((t->tx_bytes || t->rx_bytes) && t->data == NULL)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ESP32-C3 SPI1 transaction exceeds supported phase/buffer limits\n");
+        return;
+    }
     qemu_set_irq(s->cs_gpio[0], 0);
     esp32c3_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, NULL, 0);
     esp32c3_spi_txrx_buffer(s, &t->addr, t->addr_bytes, NULL, 0);
@@ -163,29 +172,26 @@ static void esp32c3_spi_perform_transaction(ESP32C3SpiState *s, ESP32C3SpiTransa
 }
 
 
-static inline void esp32c3_spi_get_addr(ESP32C3SpiState *s, uint32_t* addr, uint32_t* len)
+static inline bool esp32c3_spi_get_addr(ESP32C3SpiState *s, uint32_t* addr, uint32_t* len)
 {
     const uint32_t address = FIELD_EX32(s->mem_addr, SPI_MEM_ADDR, USR_ADDR_VALUE);
     /* SPI Flash expects the address to be sent with MSB first. We make the assumption that
      * the host computer uses a little-endian CPU. */
     *addr = bswap32(address);
 
-    const uint32_t address_len = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_ADDR_BITLEN);
-    *len = (address_len + 1) / 8;
+    const uint32_t address_bits = FIELD_EX32(s->mem_user1, SPI_MEM_USER1,
+                                              USR_ADDR_BITLEN) + 1;
+    *len = (address_bits + 7) / 8;
+    return *len > 0 && *len <= sizeof(*addr);
 }
 
 static inline void esp32c3_spi_get_dummy(ESP32C3SpiState *s, uint32_t* len)
 {
-    const uint32_t dummy_count = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_DUMMY_CYCLELEN);
+    const uint32_t dummy_count = FIELD_EX32(s->mem_user1, SPI_MEM_USER1,
+                                             USR_DUMMY_CYCLELEN) + 1;
 
-    /* Dummy cycles are interpreted as bytes by the emulated SPI Flash. As such, we shall convert
-     * our dummy cycles count in bytes, rounding it up. For example:
-     * 0 cycles = 0 byte
-     * 1 cycle = 1 byte
-     * ...
-     * 8 cycles = 1 byte
-     * 9 cycles = 2 bytes
-     * etc..
+    /* USER1 stores the cycle count minus one. The byte-oriented SSI flash
+     * model rounds the resulting number of cycles up to whole bytes.
      */
     *len = (dummy_count + 7) / 8;
 }
@@ -198,34 +204,36 @@ static void esp32c3_spi_begin_transaction(ESP32C3SpiState *s)
 
     /* Get the number of bytes to read from the device */
     if (s->mem_user & R_SPI_MEM_USER_USR_MISO_MASK) {
-        t.rx_bytes = FIELD_EX32(s->mem_miso_len, SPI_MEM_MISO_DLEN, USR_MISO_DBITLEN);
-        t.rx_bytes = (t.rx_bytes + 1) / 8;
+        uint32_t rx_bits = FIELD_EX32(s->mem_miso_len, SPI_MEM_MISO_DLEN,
+                                      USR_MISO_DBITLEN) + 1;
+        t.rx_bytes = (rx_bits + 7) / 8;
     }
 
     /* and the number of bytes to write to the device */
     if (s->mem_user & R_SPI_MEM_USER_USR_MOSI_MASK) {
-        t.tx_bytes = FIELD_EX32(s->mem_mosi_len, SPI_MEM_MOSI_DLEN, USR_MOSI_DBITLEN);
-        t.tx_bytes = (t.tx_bytes + 1) / 8;
+        uint32_t tx_bits = FIELD_EX32(s->mem_mosi_len, SPI_MEM_MOSI_DLEN,
+                                      USR_MOSI_DBITLEN) + 1;
+        t.tx_bytes = (tx_bits + 7) / 8;
     }
 
     /* Get the command and its length, in bytes
      * In theory we should test mem_user's command bit. In practice, if we do, `esptool`
      * cannot write flash successfully and detects an error */
     t.cmd = FIELD_EX32(s->mem_user2, SPI_MEM_USER2, USR_COMMAND_VALUE);
-    t.cmd_bytes = FIELD_EX32(s->mem_user2, SPI_MEM_USER2, USR_COMMAND_BITLEN);
-    t.cmd_bytes = (t.cmd_bytes + 1) / 8;
+    t.cmd_bytes = (FIELD_EX32(s->mem_user2, SPI_MEM_USER2,
+                              USR_COMMAND_BITLEN) + 1 + 7) / 8;
 
     /* Get the address and its length, in bytes */
     if (s->mem_user & R_SPI_MEM_USER_USR_ADDR_MASK) {
-        esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes);
-        if (t.addr_bytes > 0 && t.addr_bytes <= 4) {
-            t.addr = t.addr >> (32 - t.addr_bytes * 8);
+        if (!esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ESP32-C3 SPI1 invalid address length\n");
+            return;
         }
+        t.addr = t.addr >> (32 - t.addr_bytes * 8);
+    }
 
-        /* Only calculate and include dummy cycles when the USR_DUMMY bit is set! */
-        if (s->mem_user & R_SPI_MEM_USER_USR_DUMMY_MASK) {
-            esp32c3_spi_get_dummy(s, &t.dummy_bytes);
-        }
+    if (s->mem_user & R_SPI_MEM_USER_USR_DUMMY_MASK) {
+        esp32c3_spi_get_dummy(s, &t.dummy_bytes);
     }
 
     esp32c3_spi_perform_transaction(s, &t);
@@ -241,10 +249,11 @@ static void esp32c3_spi_special_command(ESP32C3SpiState *s, uint32_t command)
     switch (command >> 19 << 19) {
         case R_SPI_MEM_CMD_FLASH_READ_MASK:
             t.cmd = CMD_READ;
-            esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes);
+            if (!esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
             t.addr = t.addr >> (32 - t.addr_bytes * 8);
             t.data = s->data_reg;
-            t.rx_bytes = (FIELD_EX32(s->mem_miso_len, SPI_MEM_MISO_DLEN, USR_MISO_DBITLEN) + 1) / 8;
+            t.rx_bytes = (FIELD_EX32(s->mem_miso_len, SPI_MEM_MISO_DLEN,
+                                     USR_MISO_DBITLEN) + 1 + 7) / 8;
             break;
 
         case R_SPI_MEM_CMD_FLASH_WREN_MASK:
@@ -276,7 +285,7 @@ static void esp32c3_spi_special_command(ESP32C3SpiState *s, uint32_t command)
         case R_SPI_MEM_CMD_FLASH_PP_MASK:
             t.cmd = CMD_PP;
             t.data = s->data_reg;
-            esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes);
+            if (!esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
             /* The number of bytes to process is in the upper-byte of address */
             t.tx_bytes = (s->mem_addr >> 24) & 0xff;
             /**
@@ -290,7 +299,7 @@ static void esp32c3_spi_special_command(ESP32C3SpiState *s, uint32_t command)
 
         case R_SPI_MEM_CMD_FLASH_SE_MASK:
             t.cmd = CMD_SE;
-            esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes);
+            if (!esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
             /* For the same reasons as explained above, we need to adjust `t.addr`, but here, the shift
              * to perform is not fixed and depends on the address length */
             t.addr = t.addr >> (32 - t.addr_bytes * 8);
@@ -298,7 +307,7 @@ static void esp32c3_spi_special_command(ESP32C3SpiState *s, uint32_t command)
 
         case R_SPI_MEM_CMD_FLASH_BE_MASK:
             t.cmd = CMD_BE;
-            esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes);
+            if (!esp32c3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
             t.addr = t.addr >> (32 - t.addr_bytes * 8);
             break;
 
@@ -410,17 +419,22 @@ static void esp32c3_spi_reset(DeviceState *dev)
 {
     ESP32C3SpiState *s = ESP32C3_SPI(dev);
     memset(s->data_reg, 0, ESP32C3_SPI_BUF_WORDS * sizeof(uint32_t));
-    s->mem_ctrl1 = FIELD_DP32(s->mem_ctrl1, SPI_MEM_CTRL1, CS_HOLD_DLY_RES, 0x3ff);
-    s->mem_clock = FIELD_DP32(s->mem_clock, SPI_MEM_CLOCK, CLKCNT_N, 3);
+    s->mem_cmd = 0;
+    s->mem_addr = 0;
+    s->mem_ctrl = 0;
+    s->mem_ctrl1 = FIELD_DP32(0, SPI_MEM_CTRL1, CS_HOLD_DLY_RES, 0x3ff);
+    s->mem_ctrl2 = 0;
+    s->mem_clock = FIELD_DP32(0, SPI_MEM_CLOCK, CLKCNT_N, 3);
     s->mem_clock = FIELD_DP32(s->mem_clock, SPI_MEM_CLOCK, CLKCNT_H, 1);
     s->mem_clock = FIELD_DP32(s->mem_clock, SPI_MEM_CLOCK, CLKCNT_L, 3);
-
-    s->mem_user = FIELD_DP32(s->mem_user, SPI_MEM_USER, USR_COMMAND, 1);
-
-    s->mem_user1 = FIELD_DP32(s->mem_user1, SPI_MEM_USER1, USR_ADDR_BITLEN, 23);
+    s->mem_user = FIELD_DP32(0, SPI_MEM_USER, USR_COMMAND, 1);
+    s->mem_user1 = FIELD_DP32(0, SPI_MEM_USER1, USR_ADDR_BITLEN, 23);
     s->mem_user1 = FIELD_DP32(s->mem_user1, SPI_MEM_USER1, USR_DUMMY_CYCLELEN, 7);
-
-    s->mem_user2 = FIELD_DP32(s->mem_user2, SPI_MEM_USER2, USR_COMMAND_BITLEN, 7);
+    s->mem_user2 = FIELD_DP32(0, SPI_MEM_USER2, USR_COMMAND_BITLEN, 7);
+    s->mem_miso_len = 0;
+    s->mem_mosi_len = 0;
+    s->mem_rd_st = 0;
+    s->mem_sus_st = 0;
 
     /* In case more registers are supported in the future (MEM_MISC, MEM_TX_CRC, ...)
      * update this function with their default values */

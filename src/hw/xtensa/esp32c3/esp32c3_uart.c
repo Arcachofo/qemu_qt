@@ -1,133 +1,420 @@
 /*
- * ESP32C3 UART emulation
+ * ESP32-C3 UART device model.
  *
- * Copyright (c) 2023 Espressif Systems (Shanghai) Co. Ltd.
+ * This is a standalone C3 model: in particular, the C3 register map is not
+ * compatible with the original ESP32 UART at offsets 0x18, 0x60, 0x64, 0x68,
+ * or 0x78.
  *
- * This implementation overrides the ESP32 UARt one, check it out first.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 or
- * (at your option) any later version.
+ * Copyright (c) 2026 SimulIDE contributors
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include "qemu/fifo8.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
-#include "sysemu/sysemu.h"
-#include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "hw/registerfields.h"
+#include "hw/sysbus.h"
 #include "hw/xtensa/esp32c3/esp32c3_uart.h"
-#include "hw/xtensa/esp32c3/esp32c3_rtc_cntl.h"
+#include "system/simuliface.h"
 
-#define ESP32_UART_AUTOBAUD A_UART_AUTOBAUD
-#define ESP32_UART_CONF1    A_UART_CONF1
+#define ESP32C3_UART_APB_HZ 80000000U
+#define ESP32C3_UART_DATE_VALUE 0x02008270U
+#define ESP32C3_UART_ID_VALUE 0x00000500U
 
-static uint64_t esp32c3_uart_read(void *opaque, hwaddr addr, unsigned int size)
+static void esp32c3_uart_update_frame_time(ESP32C3UARTState *s)
 {
-    ESP32C3UARTClass *class = ESP32C3_UART_GET_CLASS(opaque);
-    ESP32C3UARTState *s = ESP32C3_UART(opaque);
-    uint32_t r = 0;
+    uint32_t bit_time_ns = MAX(1U, NANOSECONDS_PER_SECOND / s->baud_rate);
+    uint32_t data_bits = 5 + FIELD_EX32(s->regs[R_ESP32C3_UART_CONF0],
+                                        ESP32C3_UART_CONF0, BIT_NUM);
+    uint32_t stop_half_bits;
+    uint32_t frame_half_bits;
 
-    switch (addr)
-    {
-    case A_ESP32C3_UART_CONF1:
-        /* Return the mirrored conf1 */
-        r = s->conf1;
+    switch (FIELD_EX32(s->regs[R_ESP32C3_UART_CONF0],
+                       ESP32C3_UART_CONF0, STOP_BIT_NUM)) {
+    case 0:
+        stop_half_bits = 2;
         break;
-
+    case 1:
+        stop_half_bits = 3;
+        break;
     default:
-        r = class->parent_uart_read(opaque, addr, size);
+        stop_half_bits = 4;
+        break;
+    }
+    frame_half_bits = 2 + data_bits * 2 + stop_half_bits +
+                      (FIELD_EX32(s->regs[R_ESP32C3_UART_CONF0],
+                                  ESP32C3_UART_CONF0, PARITY_EN) ? 2 : 0);
+    s->frame_time_ns = MAX((uint64_t)1,
+                           ((uint64_t)bit_time_ns * frame_half_bits) / 2);
+}
+
+static void esp32c3_uart_update_baud(ESP32C3UARTState *s)
+{
+    uint32_t clkdiv = s->regs[R_ESP32C3_UART_CLKDIV];
+    uint32_t divider = FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV) * 16 +
+                       FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
+    uint32_t baud = divider ? (uint32_t)(((uint64_t)s->clock_hz * 16) / divider)
+                            : 115200;
+    uint32_t bit_time_ns;
+    bool baud_changed;
+
+    if (!baud) {
+        baud = 1;
+    }
+    baud_changed = baud != s->baud_rate;
+    s->baud_rate = baud;
+    bit_time_ns = MAX(1U, NANOSECONDS_PER_SECOND / baud);
+    esp32c3_uart_update_frame_time(s);
+
+    /* SimulIDE's UART endpoint accepts the bit period at CLKDIV's bridge
+     * address; the guest still reads/writes the actual C3 divider register. */
+    if (m_arena && baud_changed) {
+        uint64_t base = s->iomem.addr & 0x000fffff;
+        writeReg(base + A_ESP32C3_UART_CLKDIV, bit_time_ns);
+    }
+}
+
+static void esp32c3_uart_set_rx_timeout(ESP32C3UARTState *s)
+{
+    if (s->rx_timeout_enabled && s->rx_timeout_threshold &&
+        fifo8_num_used(&s->rx_fifo) && s->baud_rate) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t timeout_ns = (uint64_t)s->rx_timeout_threshold *
+                              NANOSECONDS_PER_SECOND / s->baud_rate;
+        timer_mod_ns(&s->rx_timeout_timer, now + MAX(timeout_ns, 1));
+    } else {
+        timer_del(&s->rx_timeout_timer);
+        if (!s->rx_timeout_enabled || !fifo8_num_used(&s->rx_fifo)) {
+            s->rx_timeout = false;
+        }
+    }
+}
+
+static void esp32c3_uart_update_irq(ESP32C3UARTState *s)
+{
+    uint32_t raw = s->regs[R_ESP32C3_UART_INT_RAW];
+    uint32_t rx_count = fifo8_num_used(&s->rx_fifo);
+    uint32_t tx_count = fifo8_num_used(&s->tx_fifo);
+    uint32_t int_status;
+
+    raw &= ~(R_ESP32C3_UART_INT_RAW_RXFIFO_FULL_MASK |
+             R_ESP32C3_UART_INT_RAW_TXFIFO_EMPTY_MASK |
+             R_ESP32C3_UART_INT_RAW_RXFIFO_TOUT_MASK |
+             R_ESP32C3_UART_INT_RAW_TX_DONE_MASK);
+    raw = FIELD_DP32(raw, ESP32C3_UART_INT_RAW, RXFIFO_FULL,
+                     rx_count > s->rx_full_threshold);
+    raw = FIELD_DP32(raw, ESP32C3_UART_INT_RAW, TXFIFO_EMPTY,
+                     tx_count <= s->tx_empty_threshold);
+    raw = FIELD_DP32(raw, ESP32C3_UART_INT_RAW, RXFIFO_TOUT, s->rx_timeout);
+    raw = FIELD_DP32(raw, ESP32C3_UART_INT_RAW, TX_DONE, s->tx_done);
+    s->regs[R_ESP32C3_UART_INT_RAW] = raw;
+
+    int_status = raw & s->regs[R_ESP32C3_UART_INT_ENA];
+    s->regs[R_ESP32C3_UART_INT_ST] = int_status;
+    qemu_set_irq(s->irq, int_status != 0);
+}
+
+void esp32c3_uart_receive(ESP32C3UARTState *s, uint8_t data)
+{
+    s->rx_timeout = false;
+    if (fifo8_num_free(&s->rx_fifo)) {
+        fifo8_push(&s->rx_fifo, data);
+    } else if (!FIELD_EX32(s->regs[R_ESP32C3_UART_CONF1],
+                           ESP32C3_UART_CONF1, DIS_RX_DAT_OVF)) {
+        s->regs[R_ESP32C3_UART_INT_RAW] |=
+            R_ESP32C3_UART_INT_RAW_RXFIFO_OVF_MASK;
+    }
+
+    esp32c3_uart_set_rx_timeout(s);
+    esp32c3_uart_update_irq(s);
+}
+
+static void esp32c3_uart_tx_timer_cb(void *opaque);
+
+static void esp32c3_uart_start_tx(ESP32C3UARTState *s)
+{
+    if (s->tx_busy || !fifo8_num_used(&s->tx_fifo)) {
+        return;
+    }
+
+    s->tx_busy = true;
+    if (m_arena) {
+        uint64_t base = s->iomem.addr & 0x000fffff;
+        writeReg(base + A_ESP32C3_UART_FIFO, fifo8_peek(&s->tx_fifo));
+    }
+    timer_mod_ns(&s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                               MAX(s->frame_time_ns, 1));
+}
+
+static uint32_t esp32c3_uart_fifo_status(Fifo8 *fifo)
+{
+    return fifo8_num_used(fifo) & 0x3ff;
+}
+
+static uint64_t esp32c3_uart_read(void *opaque, hwaddr addr,
+                                 unsigned int size)
+{
+    ESP32C3UARTState *s = ESP32C3_UART(opaque);
+    uint32_t value = 0;
+
+    (void)size;
+
+    if ((addr & 3) || addr >= ESP32C3_UART_REG_SIZE) {
+        return 0;
+    }
+
+    switch (addr) {
+    case A_ESP32C3_UART_FIFO:
+        if (fifo8_num_used(&s->rx_fifo)) {
+            value = fifo8_pop(&s->rx_fifo);
+            if (!fifo8_num_used(&s->rx_fifo)) {
+                timer_del(&s->rx_timeout_timer);
+                s->rx_timeout = false;
+            } else {
+                esp32c3_uart_set_rx_timeout(s);
+            }
+            esp32c3_uart_update_irq(s);
+        }
+        break;
+    case A_ESP32C3_UART_STATUS:
+        value = FIELD_DP32(value, ESP32C3_UART_STATUS, RXFIFO_CNT,
+                           esp32c3_uart_fifo_status(&s->rx_fifo));
+        value = FIELD_DP32(value, ESP32C3_UART_STATUS, TXFIFO_CNT,
+                           esp32c3_uart_fifo_status(&s->tx_fifo));
+        break;
+    case A_ESP32C3_UART_MEM_CONF:
+        value = s->regs[R_ESP32C3_UART_MEM_CONF];
+        break;
+    case A_ESP32C3_UART_MEM_TX_STATUS:
+        value = FIELD_DP32(value, ESP32C3_UART_MEM_TX_STATUS, WR_ADDR,
+                           fifo8_num_used(&s->tx_fifo) == ESP32C3_UART_FIFO_LENGTH
+                               ? 0 : fifo8_num_used(&s->tx_fifo));
+        break;
+    case A_ESP32C3_UART_MEM_RX_STATUS:
+        value = FIELD_DP32(value, ESP32C3_UART_MEM_RX_STATUS, WR_ADDR,
+                           fifo8_num_used(&s->rx_fifo) == ESP32C3_UART_FIFO_LENGTH
+                               ? 0 : fifo8_num_used(&s->rx_fifo));
+        break;
+    case A_ESP32C3_UART_DATE:
+        value = ESP32C3_UART_DATE_VALUE;
+        break;
+    case A_ESP32C3_UART_ID:
+        value = ESP32C3_UART_ID_VALUE;
+        break;
+    default:
+        value = s->regs[addr / sizeof(uint32_t)];
         break;
     }
 
-    return r;
+    return value;
 }
 
 static void esp32c3_uart_write(void *opaque, hwaddr addr,
-                       uint64_t value, unsigned int size)
+                               uint64_t value, unsigned int size)
 {
-    ESP32C3UARTClass *class = ESP32C3_UART_GET_CLASS(opaque);
     ESP32C3UARTState *s = ESP32C3_UART(opaque);
-    uint32_t autobaud = 0;
+    uint32_t data = value;
 
-    /* UART_RXD_CNT_REG register is not at the same address on the ESP32 and ESP32-C3, so make the
-     * the translation here. */
+    (void)size;
+
+    if ((addr & 3) || addr >= ESP32C3_UART_REG_SIZE) {
+        return;
+    }
+
     switch (addr) {
+    case A_ESP32C3_UART_FIFO:
+        if (fifo8_num_free(&s->tx_fifo)) {
+            fifo8_push(&s->tx_fifo, data & 0xff);
+            s->tx_done = false;
+            esp32c3_uart_start_tx(s);
+        } else {
+            /* Hardware TX FIFO overrun does not map to the RX overflow IRQ. */
+        }
+        break;
+    case A_ESP32C3_UART_INT_CLR:
+        s->regs[R_ESP32C3_UART_INT_RAW] &= ~data;
+        if (data & R_ESP32C3_UART_INT_RAW_RXFIFO_TOUT_MASK) {
+            s->rx_timeout = false;
+            esp32c3_uart_set_rx_timeout(s);
+        }
+        if (data & R_ESP32C3_UART_INT_RAW_TX_DONE_MASK) {
+            s->tx_done = false;
+        }
+        break;
+    case A_ESP32C3_UART_INT_ENA:
+        s->regs[R_ESP32C3_UART_INT_ENA] = data;
+        break;
+    case A_ESP32C3_UART_INT_RAW:
+    case A_ESP32C3_UART_INT_ST:
+    case A_ESP32C3_UART_STATUS:
+    case A_ESP32C3_UART_MEM_TX_STATUS:
+    case A_ESP32C3_UART_MEM_RX_STATUS:
+    case A_ESP32C3_UART_FSM_STATUS:
+    case A_ESP32C3_UART_LOWPULSE:
+    case A_ESP32C3_UART_HIGHPULSE:
+    case A_ESP32C3_UART_RXD_CNT:
+    case A_ESP32C3_UART_DATE:
+    case A_ESP32C3_UART_ID:
+        /* Read-only or hardware-updated registers. */
+        break;
+    case A_ESP32C3_UART_CLKDIV:
+        s->regs[R_ESP32C3_UART_CLKDIV] = data;
+        esp32c3_uart_update_baud(s);
+        esp32c3_uart_set_rx_timeout(s);
+        break;
+    case A_ESP32C3_UART_CONF0:
+        s->regs[R_ESP32C3_UART_CONF0] = data &
+            ~(R_ESP32C3_UART_CONF0_RXFIFO_RST_MASK |
+              R_ESP32C3_UART_CONF0_TXFIFO_RST_MASK);
+        if (FIELD_EX32(data, ESP32C3_UART_CONF0, RXFIFO_RST)) {
+            fifo8_reset(&s->rx_fifo);
+            s->rx_timeout = false;
+            timer_del(&s->rx_timeout_timer);
+            s->regs[R_ESP32C3_UART_INT_RAW] &=
+                ~R_ESP32C3_UART_INT_RAW_RXFIFO_OVF_MASK;
+        }
+        if (FIELD_EX32(data, ESP32C3_UART_CONF0, TXFIFO_RST)) {
+            fifo8_reset(&s->tx_fifo);
+            s->tx_busy = false;
+            s->tx_done = false;
+            timer_del(&s->tx_timer);
+        }
+        if (FIELD_EX32(data, ESP32C3_UART_CONF0, AUTOBAUD_EN)) {
+            s->regs[R_ESP32C3_UART_RXD_CNT] =
+                FIELD_DP32(0, ESP32C3_UART_RXD_CNT, EDGE_CNT, 0x3ff);
+        } else {
+            s->regs[R_ESP32C3_UART_RXD_CNT] = 0;
+        }
+        esp32c3_uart_update_frame_time(s);
+        if (m_arena) {
+            uint64_t base = s->iomem.addr & 0x000fffff;
+            writeReg(base + addr, data);
+        }
+        break;
+    case A_ESP32C3_UART_CONF1:
+        s->regs[R_ESP32C3_UART_CONF1] = data;
+        s->rx_timeout_enabled = FIELD_EX32(data, ESP32C3_UART_CONF1,
+                                           RX_TOUT_EN);
+        s->tx_empty_threshold = FIELD_EX32(data, ESP32C3_UART_CONF1,
+                                           TXFIFO_EMPTY_THRHD);
+        s->rx_full_threshold = FIELD_EX32(data, ESP32C3_UART_CONF1,
+                                          RXFIFO_FULL_THRHD);
+        esp32c3_uart_set_rx_timeout(s);
+        break;
+    case A_ESP32C3_UART_MEM_CONF:
+        s->regs[R_ESP32C3_UART_MEM_CONF] = data;
+        s->rx_timeout_threshold = FIELD_EX32(data, ESP32C3_UART_MEM_CONF,
+                                             RX_TOUT_THRHD);
+        esp32c3_uart_set_rx_timeout(s);
+        break;
+    default:
+        s->regs[addr / sizeof(uint32_t)] = data;
+        break;
+    }
 
-        case A_ESP32C3_UART_CONF0:
-            /* On the C3, AUTOBAUD is part of CONF0 register, but on the ESP32, it has its own
-             * register, poke that register instead */
-            autobaud = FIELD_EX32(value, ESP32C3_UART_CONF0, AUTOBAUD_EN) ? 1 : 0;
-            class->parent_uart_write(opaque, ESP32_UART_AUTOBAUD, autobaud, sizeof(uint32_t));
-            class->parent_uart_write(opaque, addr, value, size);
-            break;
+    esp32c3_uart_update_irq(s);
+}
 
-        case A_ESP32C3_UART_MEM_CONF:
-            s->parent.rx_tout_thres = FIELD_EX32(value, ESP32C3_UART_MEM_CONF, RX_TOUT_THRHD);
-            break;
+static const MemoryRegionOps esp32c3_uart_ops = {
+    .read = esp32c3_uart_read,
+    .write = esp32c3_uart_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
-        case A_ESP32C3_UART_CONF1:
-            /* Store the value in our own mirror as the application may read it back */
-            s->conf1 = value;
+static void esp32c3_uart_tx_timer_cb(void *opaque)
+{
+    ESP32C3UARTState *s = ESP32C3_UART(opaque);
+    uint8_t data = 0;
 
-            /* Write the protected members of the parent's structure */
-            s->parent.rx_tout_ena = FIELD_EX32(value, ESP32C3_UART_CONF1, RX_TOUT_EN);
-            s->parent.tx_empty_threshold = FIELD_EX32(value, ESP32C3_UART_CONF1, TXFIFO_EMPTY_THRHD);
-            s->parent.rx_full_threshold = FIELD_EX32(value, ESP32C3_UART_CONF1, RXFIFO_FULL_THRHD);
+    if (fifo8_num_used(&s->tx_fifo)) {
+        data = fifo8_pop(&s->tx_fifo);
+        if (FIELD_EX32(s->regs[R_ESP32C3_UART_CONF0],
+                       ESP32C3_UART_CONF0, LOOPBACK)) {
+            esp32c3_uart_receive(s, data);
+        }
+    }
+    s->tx_busy = false;
 
-            esp32_uart_set_rx_timeout(&s->parent);
-            esp32_uart_update_irq(&s->parent);
-            break;
+    if (fifo8_num_used(&s->tx_fifo)) {
+        esp32c3_uart_start_tx(s);
+    } else {
+        s->tx_done = true;
+    }
+    esp32c3_uart_update_irq(s);
+}
 
-        default:
-            class->parent_uart_write(opaque, addr, value, size);
-            break;
+static void esp32c3_uart_rx_timeout_timer_cb(void *opaque)
+{
+    ESP32C3UARTState *s = ESP32C3_UART(opaque);
+
+    if (s->rx_timeout_enabled && fifo8_num_used(&s->rx_fifo)) {
+        s->rx_timeout = true;
+        esp32c3_uart_update_irq(s);
     }
 }
 
-static void esp32c3_uart_realize(DeviceState *dev, Error **errp)
+static void esp32c3_uart_reset(DeviceState *dev)
 {
-    // ESP32C3UARTState* esp32c3 = ESP32C3_UART(dev);
-    ESP32C3UARTClass* esp32c3_class = ESP32C3_UART_GET_CLASS(dev);
+    ESP32C3UARTState *s = ESP32C3_UART(dev);
 
-    /* Call the realize function of the parent class: ESP32UARTClass */
-    esp32c3_class->parent_realize(dev, errp);
+    memset(s->regs, 0, sizeof(s->regs));
+    fifo8_reset(&s->tx_fifo);
+    fifo8_reset(&s->rx_fifo);
+    timer_del(&s->tx_timer);
+    timer_del(&s->rx_timeout_timer);
+
+    s->regs[R_ESP32C3_UART_CLKDIV] = 0x2b6;
+    s->regs[R_ESP32C3_UART_CONF0] = (1 << 4) | (3 << 2);
+    s->regs[R_ESP32C3_UART_CONF1] = (0x60 << 9) | 0x60;
+    s->regs[R_ESP32C3_UART_MEM_CONF] = (10 << 16) | (1 << 4) | (1 << 1);
+    s->tx_empty_threshold = 0x60;
+    s->rx_full_threshold = 0x60;
+    s->rx_timeout_threshold = 10;
+    s->rx_timeout_enabled = false;
+    s->rx_timeout = false;
+    s->tx_busy = false;
+    s->tx_done = false;
+    s->clock_hz = ESP32C3_UART_APB_HZ;
+    s->baud_rate = 115200;
+    esp32c3_uart_update_frame_time(s);
+    esp32c3_uart_update_irq(s);
 }
-
 
 static void esp32c3_uart_init(Object *obj)
 {
-    /* No need to call parent's class function, this is done automatically by the QOM, even before
-     * calling the current function. */
-}
+    ESP32C3UARTState *s = ESP32C3_UART(obj);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
+    memory_region_init_io(&s->iomem, obj, &esp32c3_uart_ops, s,
+                          TYPE_ESP32C3_UART, ESP32C3_UART_REG_SIZE);
+    sysbus_init_mmio(sbd, &s->iomem);
+    sysbus_init_irq(sbd, &s->irq);
+    fifo8_create(&s->tx_fifo, ESP32C3_UART_FIFO_LENGTH);
+    fifo8_create(&s->rx_fifo, ESP32C3_UART_FIFO_LENGTH);
+    timer_init_ns(&s->tx_timer, QEMU_CLOCK_VIRTUAL,
+                  esp32c3_uart_tx_timer_cb, s);
+    timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL,
+                  esp32c3_uart_rx_timeout_timer_cb, s);
+    esp32c3_uart_reset(DEVICE(obj));
+}
 
 static void esp32c3_uart_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    ESP32C3UARTClass* esp32c3 = ESP32C3_UART_CLASS(klass);
-    ESP32UARTClass* esp32 = ESP32_UART_CLASS(klass);
 
-    /* Set our class' parent_realize field to the current realize function, set by the
-     * parent class initializer.
-     * After doing this, it will be necessary for our function, esp32c3_uart_realize,
-     * to manually call the parent's one. */
-    device_class_set_parent_realize(dc, esp32c3_uart_realize, &esp32c3->parent_realize);
-
-    /* Override the UART operations functions */
-    esp32c3->parent_uart_write = esp32->uart_write;
-    esp32c3->parent_uart_read = esp32->uart_read;
-    esp32->uart_write = esp32c3_uart_write;
-    esp32->uart_read = esp32c3_uart_read;
+    dc->legacy_reset = esp32c3_uart_reset;
 }
 
 static const TypeInfo esp32c3_uart_info = {
     .name = TYPE_ESP32C3_UART,
-    .parent = TYPE_ESP32_UART,
+    .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ESP32C3UARTState),
     .instance_init = esp32c3_uart_init,
     .class_init = esp32c3_uart_class_init,
-    .class_size = sizeof(ESP32C3UARTClass)
 };
 
 static void esp32c3_uart_register_types(void)

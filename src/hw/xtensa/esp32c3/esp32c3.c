@@ -28,29 +28,31 @@
 #include "sysemu/reset.h"
 #include "net/net.h"
 #include "elf.h"
-#include "hw/misc/esp32c3_reg.h"
-#include "hw/misc/esp32_simulide_bridge.h"
-#include "hw/misc/esp32c3_rtc_cntl.h"
-#include "hw/misc/esp32c3_cache.h"
-#include "hw/char/esp32c3_uart.h"
-#include "hw/gpio/esp32c3_gpio.h"
-#include "hw/nvram/esp32c3_efuse.h"
-#include "hw/riscv/esp32c3_clk.h"
+#include "hw/xtensa/esp32c3/esp32c3_reg.h"
+#include "hw/xtensa/esp32c3/esp32c3_rtc_cntl.h"
+#include "hw/xtensa/esp32c3/esp32c3_cache.h"
+#include "hw/xtensa/esp32c3/esp32c3_uart.h"
+#include "hw/xtensa/esp32c3/esp32c3_gpio.h"
+#include "hw/xtensa/esp32c3/esp32c3_efuse.h"
+#include "hw/xtensa/esp32c3/esp32c3_clk.h"
 #include "hw/riscv/esp32c3_intmatrix.h"
-#include "hw/dma/esp32_slc.h"
-#include "hw/misc/esp32c3_sha.h"
-#include "hw/timer/esp32c3_timg.h"
-#include "hw/timer/esp32c3_systimer.h"
-#include "hw/ssi/esp32c3_spi.h"
-#include "hw/misc/esp32c3_rtc_cntl.h"
-#include "hw/misc/esp32c3_aes.h"
-#include "hw/misc/esp32c3_rsa.h"
-#include "hw/misc/esp32c3_hmac.h"
-#include "hw/misc/esp32c3_ds.h"
-#include "hw/misc/esp32c3_xts_aes.h"
-#include "hw/misc/esp32c3_jtag.h"
-#include "hw/dma/esp32c3_gdma.h"
-#include "hw/display/esp_rgb.h"
+#include "hw/riscv/riscv_simulide_irq.h"
+#include "hw/xtensa/esp_common/esp_rgb.h"
+#include "hw/irq.h"
+#include "system/simuliface.h"
+#include "hw/xtensa/esp32c3/esp32c3_sha.h"
+#include "hw/xtensa/esp32c3/esp32c3_timg.h"
+#include "hw/xtensa/esp32c3/esp32c3_systimer.h"
+#include "hw/xtensa/esp32c3/esp32c3_spi.h"
+#include "hw/xtensa/esp32c3/esp32c3_gp_spi.h"
+#include "hw/xtensa/esp32c3/esp32c3_aes.h"
+#include "hw/xtensa/esp32c3/esp32c3_rsa.h"
+#include "hw/xtensa/esp32c3/esp32c3_hmac.h"
+#include "hw/xtensa/esp32c3/esp32c3_ds.h"
+#include "hw/xtensa/esp32c3/esp32c3_xts_aes.h"
+#include "hw/xtensa/esp32c3/esp32c3_jtag.h"
+#include "hw/xtensa/esp32c3/esp32c3_gdma.h"
+#include "hw/xtensa/esp32c3/esp32c3_i2c.h"
 
 #define ESP32C3_IO_WARNING          0
 
@@ -87,6 +89,8 @@ struct Esp32C3MachineState {
     ESP32C3TimgState timg[2];
     ESP32C3SysTimerState systimer;
     ESP32C3SpiState spi1;
+    ESP32C3GpSpiState spi2;
+    ESP32C3I2CState i2c;
     ESP32C3RtcCntlState rtccntl;
     ESP32C3UsbJtagState jtag;
     ESPRgbState rgb;
@@ -106,6 +110,32 @@ struct Esp32C3MachineState {
 /* This will create a macro ESP32_MACHINE, which can be used to check and cast a generic MachineClass
  * to the specific class we defined above: Esp32C3MachineState. */
 OBJECT_DECLARE_SIMPLE_TYPE(Esp32C3MachineState, ESP32C3_MACHINE)
+
+static Esp32C3MachineState *esp32c3_active_machine;
+
+bool riscv_simulide_irq_dispatch(uint64_t irq_number, uint64_t irq_level)
+{
+    Esp32C3MachineState *ms = esp32c3_active_machine;
+
+    if (!ms) {
+        return false;
+    }
+
+    if ((irq_level & ESP32C3_UART_SIM_RX_EVENT) &&
+        irq_number >= ETS_UART0_INTR_SOURCE &&
+        irq_number <= ETS_UART1_INTR_SOURCE) {
+        esp32c3_uart_receive(&ms->uart[irq_number - ETS_UART0_INTR_SOURCE],
+                             (irq_level >> 8) & 0xff);
+        return true;
+    }
+
+    if (irq_number < ESP32C3_INT_MATRIX_INPUTS) {
+        qemu_set_irq(qdev_get_gpio_in(DEVICE(&ms->intmatrix), irq_number),
+                     irq_level != 0);
+        return true;
+    }
+    return false;
+}
 
 /* Memory entries for ESP32-C3 */
 enum MemoryRegions {
@@ -145,6 +175,10 @@ static bool addr_in_range(hwaddr addr, hwaddr start, hwaddr end)
 
 static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
+        return m_arena ? readReg(addr) : 0;
+    }
+
     if (addr_in_range(addr + ESP32C3_IO_START_ADDR, DR_REG_RTC_I2C_BASE, DR_REG_RTC_I2C_BASE + 0x100)) {
         return (uint32_t) 0xffffff;
     } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
@@ -170,6 +204,13 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 
 static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
+    if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
+        if (m_arena) {
+            writeReg(addr, value);
+        }
+        return;
+    }
+
 #if ESP32C3_IO_WARNING
         warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
 #endif
@@ -205,8 +246,8 @@ static void esp32c3_init_spi_flash(Esp32C3MachineState *ms, BlockBackend* blk)
 
     switch (image_size) {
         case 2  * MB: flash_model = "w25x16";    break;
-        case 4  * MB: flash_model = "gd25q32";   break;
-        case 8  * MB: flash_model = "gd25q64";   break;
+        case 4  * MB: flash_model = "w25q32";    break;
+        case 8  * MB: flash_model = "w25q64";    break;
         case 16 * MB: flash_model = "is25lp128"; break;
         default:
             error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
@@ -257,6 +298,7 @@ static void esp32c3_init_openeth(Esp32C3MachineState *ms)
 static void esp32c3_load_firmware(MachineState *machine)
 {
     Esp32C3MachineState *ms = ESP32C3_MACHINE(machine);
+    esp32c3_active_machine = ms;
     const char *bios_filename = NULL;
 
     if (machine->firmware) bios_filename = machine->firmware;
@@ -386,10 +428,6 @@ static void esp32c3_machine_init(MachineState *machine)
         char name[16];
         snprintf(name, sizeof(name), "uart%d", i);
         object_initialize_child(OBJECT(machine), name, &ms->uart[i], TYPE_ESP32C3_UART);
-
-        snprintf(name, sizeof(name), "serial%d", i);
-        object_property_add_alias(OBJECT(machine), name, OBJECT(&ms->uart[i]), "chardev");
-        qdev_prop_set_chr(DEVICE(&ms->uart[i]), "chardev", serial_hd(i));
     }
 
     object_initialize_child(OBJECT(machine), "intmatrix", &ms->intmatrix, TYPE_ESP32C3_INTMATRIX);
@@ -408,6 +446,8 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "timg1", &ms->timg[1], TYPE_ESP32C3_TIMG);
     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
     object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C3_SPI);
+    object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C3_GP_SPI);
+    object_initialize_child(OBJECT(machine), "i2c", &ms->i2c, TYPE_ESP32C3_I2C);
     object_initialize_child(OBJECT(machine), "rtccntl", &ms->rtccntl, TYPE_ESP32C3_RTC_CNTL);
     object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
     object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
@@ -463,6 +503,25 @@ static void esp32c3_machine_init(MachineState *machine)
         }
     }
 
+    /* GP-SPI2 controller used by firmware and routed to SimulIDE pins. */
+    {
+        sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->spi2), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
+    }
+
+    /* I2C controller (single instance on ESP32-C3) */
+    {
+        ms->i2c.number = 0;
+        sysbus_realize(SYS_BUS_DEVICE(&ms->i2c), &error_fatal);
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c), 0);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_I2C_EXT_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->i2c), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_I2C_EXT0_INTR_SOURCE));
+    }
+
     for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
         const hwaddr uart_base[] = { DR_REG_UART_BASE, DR_REG_UART1_BASE };
         sysbus_realize(SYS_BUS_DEVICE(&ms->uart[i]), &error_fatal);
@@ -477,6 +536,10 @@ static void esp32c3_machine_init(MachineState *machine)
         sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 1,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_NMI_SOURCE));
     }
 
     /* (Extmem) Cache realization */
@@ -635,11 +698,6 @@ static void esp32c3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, DR_REG_FRAMEBUF_BASE, mr, 0);
         memory_region_add_subregion_overlap(sys_mem, esp32c3_memmap[ESP32C3_MEMREGION_FRAMEBUF].base, &ms->rgb.vram, 0);
     }
-
-    DeviceState *virtual_wifi = qdev_new(TYPE_ESP32_SLC);
-    qemu_configure_nic_device(virtual_wifi, true, NULL);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(virtual_wifi), &error_fatal);
-    memory_region_add_subregion(sys_mem, 0x60058000, sysbus_mmio_get_region(SYS_BUS_DEVICE(virtual_wifi), 0));
 
     ///esp32c3_simulide_bridge_create(sys_mem, DEVICE(&ms->intmatrix));
 }

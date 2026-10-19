@@ -17,8 +17,8 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
-#include "hw/riscv/esp32c3_clk.h"
-#include "hw/riscv/esp32c3_clk_defs.h"
+#include "hw/xtensa/esp32c3/esp32c3_clk.h"
+#include "hw/xtensa/esp32c3/esp32c3_clk_defs.h"
 
 
 #define CLOCK_DEBUG      0

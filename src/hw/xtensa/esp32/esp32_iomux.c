@@ -90,11 +90,7 @@ static void esp32_iomux_write( void *opaque, hwaddr addr, uint64_t value, unsign
     if( s->muxgpios[pin] == value ) return;
     s->muxgpios[pin]= value;
 
-    waitForSynch();
-    m_arena->regAddr    = IOMUX_OFFSET+addr;
-    m_arena->regData    = value;
-    m_arena->simuAction = SIM_WRITE;
-    m_arena->simuTime = getQemu_ps();
+    writeReg( (s->iomem.addr & 0x000FFFFF)+addr, value );
 }
 
 static const MemoryRegionOps iomux_ops = {

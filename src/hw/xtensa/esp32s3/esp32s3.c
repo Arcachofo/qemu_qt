@@ -252,20 +252,11 @@ static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk)
     int64_t image_size = blk_getlength(blk);
 
     switch (image_size) {
-        case 2 * MB:
-            flash_model = "w25x16";
-            break;
-        case 4 * MB:
-            flash_model = "gd25q32";
-            break;
-        case 8 * MB:
-            flash_model = "gd25q64";
-            break;
-        case 16 * MB:
-            flash_model = "is25lp128";
-            break;
-        default:
-            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
+        case  2 * MB: flash_model = "w25x16";    break;
+        case  4 * MB: flash_model = "w25q32";    break;
+        case  8 * MB: flash_model = "w25q64";    break;
+        case 16 * MB: flash_model = "is25lp128"; break;
+        default: error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
             return;
     }
 
@@ -728,6 +719,14 @@ static void esp32s3_machine_init(MachineState *machine)
         sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 1,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_NMI_SOURCE));
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 2,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE2));
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 3,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_NMI_SOURCE2));
     }
 
     {
@@ -872,7 +871,7 @@ static void esp32s3_machine_init(MachineState *machine)
             ss->cpu[0].env.pc = XCHAL_RESET_VECTOR_PADDR;
         }
     } else {
-        char *rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rev0_rom.bin");
+        char *rom_binary = qemu_find_file( QEMU_FILE_TYPE_BIOS, "esp32s3_rom.bin");
         if (rom_binary == NULL) {
             error_report("Error: -bios argument not set, and ROM code binary not found (1)");
             exit(1);
@@ -887,7 +886,7 @@ static void esp32s3_machine_init(MachineState *machine)
 
         if (ESP32S3_CPU_COUNT > 1)
         {
-            rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rev0_rom.bin");
+            rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rom.bin");
             if (rom_binary == NULL) {
                 error_report("Error: -bios argument not set, and ROM code binary not found (2)");
                 exit(1);
@@ -907,19 +906,13 @@ static void esp32s3_machine_init(MachineState *machine)
 static ram_addr_t esp32s3_fixup_ram_size(ram_addr_t requested_size)
 {
     ram_addr_t size;
-    if (requested_size == 0) {
-        size = 0;
-    } else if (requested_size <= 2 * MiB) {
-        size = 2 * MiB;
-    } else if (requested_size <= 4 * MiB ) {
-        size = 4 * MiB;
-    } else if (requested_size <= 8 * MiB ) {
-        size = 8 * MiB;
-    } else if (requested_size <= 16 * MiB ) {
-        size = 16 * MiB;
-    } else if (requested_size <= 32 * MiB ) {
-        size = 32 * MiB;
-    } else {
+    if      (requested_size == 0        ) size = 0;
+    else if (requested_size <=  2 * MiB ) size = 2 * MiB;
+    else if (requested_size <=  4 * MiB ) size = 4 * MiB;
+    else if (requested_size <=  8 * MiB ) size = 8 * MiB;
+    else if (requested_size <= 16 * MiB ) size = 16 * MiB;
+    else if (requested_size <= 32 * MiB ) size = 32 * MiB;
+    else {
         qemu_log("RAM size larger than 32 MB not supported\n");
         size = 32 * MiB;
     }
@@ -951,4 +944,3 @@ static void esp32s3_machine_type_init(void)
 }
 
 type_init(esp32s3_machine_type_init);
-

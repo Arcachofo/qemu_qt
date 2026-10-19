@@ -1,81 +1,63 @@
 #pragma once
 
-#include "hw/xtensa/esp32/esp32_uart.h"
-
+#include "qemu/fifo8.h"
+#include "qemu/timer.h"
+#include "hw/sysbus.h"
+#include "hw/registerfields.h"
 
 #define TYPE_ESP32C3_UART "esp32c3_soc.uart"
-/* This macro can be used to "convert" a generic object into a more specific object, here ESP32C3UARTState.
- * For example, it can convert a DeviceState to a ESP32C3UARTState */
 #define ESP32C3_UART(obj) OBJECT_CHECK(ESP32C3UARTState, (obj), TYPE_ESP32C3_UART)
-/* This one can be used to get the class of a given object.
- * For example, it can give the ESP32UARTClass type structure out of a DeviceState or a
- * ESP32C3UARTState structure. */
-#define ESP32C3_UART_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C3UARTClass, obj, TYPE_ESP32C3_UART)
-/* Finally, this macro is used to convert a generic class to ESP32C3UARTClass.
- * For example, it can be used to convert an ObjectClass to a ESP32C3UARTClass*/
-#define ESP32C3_UART_CLASS(klass) OBJECT_CLASS_CHECK(ESP32C3UARTClass, klass, TYPE_ESP32C3_UART)
+#define ESP32C3_UART_FIFO_LENGTH 128
+#define ESP32C3_UART_REG_SIZE 0x84
+#define ESP32C3_UART_SIM_RX_EVENT (1ULL << 5)
 
-typedef struct ESP32C3UARTState {
-    ESP32UARTState parent;
-
-    uint32_t conf1;
-} ESP32C3UARTState;
-
-typedef struct ESP32C3UARTClass {
-    ESP32UARTClass parent_class;
-
-    /* These function pointers will be during class init, they will be populated
-     * by device_class_set_parent_* functions. They can then be called in the
-     * respective class methods: realize. */
-    DeviceRealize parent_realize;
-
-    /* Virtual attributes/methods overriden */
-    void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
-    uint64_t (*parent_uart_read)(void *opaque, hwaddr addr, unsigned int size);
-} ESP32C3UARTClass;
-
-
-/**
- * Define the ESP32-C3 specific registers, or the ones that saw their address or fields
- * changed from the ESP32 UART
- */
+/* ESP32-C3 UART register offsets. 0x18 is RX_FILT, not ESP32 AUTOBAUD. */
+REG32(ESP32C3_UART_FIFO, 0x00)
+REG32(ESP32C3_UART_INT_RAW, 0x04)
+    FIELD(ESP32C3_UART_INT_RAW, RXFIFO_FULL, 0, 1)
+    FIELD(ESP32C3_UART_INT_RAW, TXFIFO_EMPTY, 1, 1)
+    FIELD(ESP32C3_UART_INT_RAW, RXFIFO_OVF, 4, 1)
+    FIELD(ESP32C3_UART_INT_RAW, RXFIFO_TOUT, 8, 1)
+    FIELD(ESP32C3_UART_INT_RAW, TX_DONE, 14, 1)
+REG32(ESP32C3_UART_INT_ST, 0x08)
+REG32(ESP32C3_UART_INT_ENA, 0x0c)
+REG32(ESP32C3_UART_INT_CLR, 0x10)
+REG32(ESP32C3_UART_CLKDIV, 0x14)
+    FIELD(ESP32C3_UART_CLKDIV, CLKDIV, 0, 12)
+    FIELD(ESP32C3_UART_CLKDIV, CLKDIV_FRAG, 20, 4)
+REG32(ESP32C3_UART_RX_FILT, 0x18)
+REG32(ESP32C3_UART_STATUS, 0x1c)
+    FIELD(ESP32C3_UART_STATUS, RXFIFO_CNT, 0, 10)
+    FIELD(ESP32C3_UART_STATUS, TXFIFO_CNT, 16, 10)
 REG32(ESP32C3_UART_CONF0, 0x20)
     FIELD(ESP32C3_UART_CONF0, MEM_CLK_EN, 28, 1)
     FIELD(ESP32C3_UART_CONF0, AUTOBAUD_EN, 27, 1)
-    FIELD(ESP32C3_UART_CONF0, ERR_WR_MASK, 26, 1)
-    FIELD(ESP32C3_UART_CONF0, CLK_EN, 25, 1)
-    FIELD(ESP32C3_UART_CONF0, DTR_INV, 24, 1)
-    FIELD(ESP32C3_UART_CONF0, RTS_INV, 23, 1)
-    FIELD(ESP32C3_UART_CONF0, TXD_INV, 22, 1)
-    FIELD(ESP32C3_UART_CONF0, DSR_INV, 21, 1)
-    FIELD(ESP32C3_UART_CONF0, CTS_INV, 20, 1)
-    FIELD(ESP32C3_UART_CONF0, RXD_INV, 19, 1)
     FIELD(ESP32C3_UART_CONF0, TXFIFO_RST, 18, 1)
     FIELD(ESP32C3_UART_CONF0, RXFIFO_RST, 17, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_EN, 16, 1)
-    FIELD(ESP32C3_UART_CONF0, TX_FLOW_EN, 15, 1)
     FIELD(ESP32C3_UART_CONF0, LOOPBACK, 14, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_RX_INV, 13, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_TX_INV, 12, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_WCTL, 11, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_TX_EN, 10, 1)
-    FIELD(ESP32C3_UART_CONF0, IRDA_DPLX, 9, 1)
-    FIELD(ESP32C3_UART_CONF0, TXD_BRK, 8, 1)
-    FIELD(ESP32C3_UART_CONF0, SW_DTR, 7, 1)
-    FIELD(ESP32C3_UART_CONF0, SW_RTS, 6, 1)
     FIELD(ESP32C3_UART_CONF0, STOP_BIT_NUM, 4, 2)
     FIELD(ESP32C3_UART_CONF0, BIT_NUM, 2, 2)
     FIELD(ESP32C3_UART_CONF0, PARITY_EN, 1, 1)
-    FIELD(ESP32C3_UART_CONF0, PARITY, 0, 1)
-
 REG32(ESP32C3_UART_CONF1, 0x24)
     FIELD(ESP32C3_UART_CONF1, RX_TOUT_EN, 21, 1)
-    FIELD(ESP32C3_UART_CONF1, RX_FLOW_EN, 20, 1)
-    FIELD(ESP32C3_UART_CONF1, RX_TOUT_FLOW_DIS, 19, 1)
     FIELD(ESP32C3_UART_CONF1, DIS_RX_DAT_OVF, 18, 1)
     FIELD(ESP32C3_UART_CONF1, TXFIFO_EMPTY_THRHD, 9, 9)
     FIELD(ESP32C3_UART_CONF1, RXFIFO_FULL_THRHD, 0, 9)
-
+REG32(ESP32C3_UART_LOWPULSE, 0x28)
+REG32(ESP32C3_UART_HIGHPULSE, 0x2c)
+REG32(ESP32C3_UART_RXD_CNT, 0x30)
+    FIELD(ESP32C3_UART_RXD_CNT, EDGE_CNT, 0, 10)
+REG32(ESP32C3_UART_FLOW_CONF, 0x34)
+REG32(ESP32C3_UART_SLEEP_CONF, 0x38)
+REG32(ESP32C3_UART_SWFC_CONF0, 0x3c)
+REG32(ESP32C3_UART_SWFC_CONF1, 0x40)
+REG32(ESP32C3_UART_TXBRK_CONF, 0x44)
+REG32(ESP32C3_UART_IDLE_CONF, 0x48)
+REG32(ESP32C3_UART_RS485_CONF, 0x4c)
+REG32(ESP32C3_UART_AT_CMD_PRECNT, 0x50)
+REG32(ESP32C3_UART_AT_CMD_POSTCNT, 0x54)
+REG32(ESP32C3_UART_AT_CMD_GAPTOUT, 0x58)
+REG32(ESP32C3_UART_AT_CMD_CHAR, 0x5c)
 REG32(ESP32C3_UART_MEM_CONF, 0x60)
     FIELD(ESP32C3_UART_MEM_CONF, MEM_FORCE_PU, 27, 1)
     FIELD(ESP32C3_UART_MEM_CONF, MEM_FORCE_PD, 26, 1)
@@ -83,3 +65,44 @@ REG32(ESP32C3_UART_MEM_CONF, 0x60)
     FIELD(ESP32C3_UART_MEM_CONF, RX_FLOW_THRHD, 7, 9)
     FIELD(ESP32C3_UART_MEM_CONF, TX_SIZE, 4, 3)
     FIELD(ESP32C3_UART_MEM_CONF, RX_SIZE, 1, 3)
+REG32(ESP32C3_UART_MEM_TX_STATUS, 0x64)
+    FIELD(ESP32C3_UART_MEM_TX_STATUS, RD_ADDR, 2, 11)
+    FIELD(ESP32C3_UART_MEM_TX_STATUS, WR_ADDR, 13, 11)
+REG32(ESP32C3_UART_MEM_RX_STATUS, 0x68)
+    FIELD(ESP32C3_UART_MEM_RX_STATUS, RD_ADDR, 2, 11)
+    FIELD(ESP32C3_UART_MEM_RX_STATUS, WR_ADDR, 13, 11)
+REG32(ESP32C3_UART_FSM_STATUS, 0x6c)
+REG32(ESP32C3_UART_POSPULSE, 0x70)
+REG32(ESP32C3_UART_NEGPULSE, 0x74)
+REG32(ESP32C3_UART_CLK_CONF, 0x78)
+REG32(ESP32C3_UART_DATE, 0x7c)
+REG32(ESP32C3_UART_ID, 0x80)
+
+#define ESP32C3_UART_REG_WORDS (R_ESP32C3_UART_ID + 1)
+
+typedef struct ESP32C3UARTState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    MemoryRegionOps iomem_ops;
+    qemu_irq irq;
+    QEMUTimer tx_timer;
+    QEMUTimer rx_timeout_timer;
+    Fifo8 tx_fifo;
+    Fifo8 rx_fifo;
+
+    uint32_t regs[ESP32C3_UART_REG_WORDS];
+    uint32_t tx_empty_threshold;
+    uint32_t rx_full_threshold;
+    uint32_t rx_timeout_threshold;
+    uint32_t clock_hz;
+    uint32_t baud_rate;
+    uint64_t frame_time_ns;
+    bool rx_timeout_enabled;
+    bool rx_timeout;
+    bool tx_busy;
+    bool tx_done;
+} ESP32C3UARTState;
+
+/* Shared-arena RX event: byte is in bits 8..15 and this marker is set. */
+void esp32c3_uart_receive(ESP32C3UARTState *s, uint8_t data);

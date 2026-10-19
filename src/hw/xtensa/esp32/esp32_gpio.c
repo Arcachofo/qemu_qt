@@ -166,6 +166,9 @@ static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigne
 {
     Esp32GpioState *gpioS = ESP32_GPIO( opaque );
 
+    //printf("QEMU GPIO MMIO write: offset=0x%03" PRIx64 " value=0x%08" PRIx64 "\n", (uint64_t)addr, value);
+    fflush( stdout );
+
     if( addr  < 0x20 )
     {
         uint32_t oldOut    = gpioS->gpio_out;

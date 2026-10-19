@@ -127,7 +127,7 @@ typedef struct ESPUARTClass {
  * @brief Enable the RX timeout according to the protected members of ESP32UARTState, as such, their
  * values must be set and valid when calling this function.
  */
-/// void esp32_uart_set_rx_timeout(ESP32UARTState *s);
+void esp32_uart_set_rx_timeout(ESP32UARTState *s);
 
 
 /**
