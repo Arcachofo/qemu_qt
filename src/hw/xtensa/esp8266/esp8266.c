@@ -302,6 +302,7 @@ static void esp8266_machine_init(MachineState *machine)
         snprintf(name, sizeof(name), "uart%d", i);
         ms->uart[i] = qdev_new(TYPE_ESP32_UART);
         qdev_prop_set_chr(ms->uart[i], "chardev", serial_hd(i));
+        qdev_prop_set_bit(ms->uart[i], "apb-clock", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(ms->uart[i]), &error_fatal);
         hwaddr base = (i == 0) ? ESP8266_UART0_BASE : ESP8266_UART1_BASE;
         memory_region_add_subregion(get_system_memory(), base, sysbus_mmio_get_region(SYS_BUS_DEVICE(ms->uart[i]), 0));

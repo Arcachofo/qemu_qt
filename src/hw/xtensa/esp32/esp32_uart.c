@@ -165,7 +165,8 @@ static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
 static void updateBaud( ESP32UARTState *s )
 {
     uint32_t baud_rate = 115273;
-    uint32_t freq = s->use_apb ? esp32_soc_get_apb_freq() : 1000000;
+    uint32_t freq = (s->use_apb || s->apb_clock) ?
+                    esp32_soc_get_apb_freq() : 1000000;
     if( freq == 0 ) freq = 40000001;
     if( s->clkdiv ) baud_rate = (freq << 4) / s->clkdiv;
 
@@ -413,6 +414,7 @@ static void esp32_uart_init(Object *obj)
 
 static Property esp32_uart_properties[] = {
     DEFINE_PROP_CHR("chardev", ESP32UARTState, chr),
+    DEFINE_PROP_BOOL("apb-clock", ESP32UARTState, apb_clock, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 

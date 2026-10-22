@@ -96,6 +96,7 @@ typedef struct ESPUARTState {
     uint64_t frame_time_ns;
 
     uint8_t use_apb;
+    bool apb_clock;
     uint32_t clkdiv;
 
     Fifo8 rx_fifo;

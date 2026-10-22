@@ -45,6 +45,8 @@ void esp8266_wdev_reset(Esp8266WdevState *s);
 #define TYPE_ESP8266_WIFI "esp8266_wifi"
 OBJECT_DECLARE_SIMPLE_TYPE(Esp8266WifiState, ESP8266_WIFI)
 
+#define ESP8266_WIFI_TX_PENDING_MAX 8
+
 struct Esp8266WifiState {
     SysBusDevice parent_obj;
     NICConf conf;
@@ -54,6 +56,12 @@ struct Esp8266WifiState {
     uint32_t lmac_table;  /* SDK lmac TX queue table base (0 = not found) */
     uint32_t tx_entry;    /* LMAC table entry awaiting hardware completion */
     unsigned tx_ac;       /* hardware AC for the pending LMAC TX entry */
+    uint32_t tx_pending_entry[ESP8266_WIFI_TX_PENDING_MAX];
+    unsigned tx_pending_ac[ESP8266_WIFI_TX_PENDING_MAX];
+    uint32_t tx_pending_len[ESP8266_WIFI_TX_PENDING_MAX];
+    unsigned tx_pending_head;
+    unsigned tx_pending_count;
     QEMUTimer *tx_complete_timer;
+    QEMUTimer *tx_start_timer;
     bool lmac_table_searched;
 };

@@ -161,9 +161,9 @@ static uint64_t esp8266_wdev_read(void *opaque, hwaddr addr, unsigned size)
 /* EXPERIMENT: 1 = suppress the speculative TX-success event (bit 19). */
 #define ESP8266_EXP_NO_TX_SUCCESS 0
 #define ESP8266_WIFI_RX_HDR_SIZE    12
-#define ESP8266_WIFI_RX_SIG_MODE_LEGACY BIT(14)
 #define ESP8266_LMAC_FLAG_OFF       17
 #define ESP8266_WIFI_TX_DELAY_NS    10000000
+#define ESP8266_WIFI_TX_START_GAP_NS 1000000
 /* Per-AC TX queue registers: qbase(ac) = 0x3ff20a00 - 24*ac;
  * desc code at qbase+0x3c0 (bits 12-21), control/kick at qbase+0x3c4
  * (bits 30-31 kick). Observed AC0 kick: 0x0dc0=0, 0x0dc4|=0xc0000000. */
@@ -262,29 +262,28 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
     bool softap_bssid = !memcmp(frame->bssid_address,
                                 s->net.softap_macaddr, 6);
 
-    /* The emulator exposes one STA and one SoftAP address. Until both SDK
-     * filter banks are independently modeled, mark matches in either slot so
-     * scan traffic is delivered to the active station receive path. */
+    /* SDK filter bank 0 belongs to the STA interface and bank 1 to the
+     * SoftAP interface. Marking both banks for one frame makes libpp route
+     * STA traffic through the SoftAP path (bit 31). */
     if (s->net.mode == Esp32_Mode_Station) {
-        if (station_da) {
-            match |= BIT(28) | BIT(29); /* damatch0/1 */
+        if (station_da || (frame->destination_address[0] & 1)) {
+            match |= BIT(28); /* damatch0 */
         }
         if (broadcast_bssid || ap_bssid) {
-            match |= BIT(30) | BIT(31); /* bssidmatch0/1 */
+            match |= BIT(30); /* bssidmatch0 */
         }
     } else {
-        if (softap_da) {
-            match |= BIT(28) | BIT(29); /* damatch0/1 */
+        if (softap_da || (frame->destination_address[0] & 1)) {
+            match |= BIT(29); /* damatch1 */
         }
         if (broadcast_bssid || softap_bssid) {
-            match |= BIT(30) | BIT(31); /* bssidmatch0/1 */
+            match |= BIT(31); /* bssidmatch1 */
         }
     }
 
     /* Synthetic management frames use the 1 Mbps legacy rate. RxControl
-     * sig_mode=1 denotes a legacy frame; zero denotes 802.11n/HT. */
+     * sig_mode=0 denotes a legacy frame; one denotes 802.11n/HT. */
     rx_ctrl[0] = (uint8_t)signal_strength |
-                 ESP8266_WIFI_RX_SIG_MODE_LEGACY |
                  ((frame->destination_address[0] & 1) << 12) |
                  ((length & 0xfff) << 16) | match;
     rx_ctrl[1] = 0;
@@ -345,6 +344,11 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
     return true;
 }
 
+static void esp8266_wifi_start_next_tx(Esp8266WifiState *s);
+static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
+                                            uint32_t entry, unsigned ac,
+                                            uint32_t expected_len);
+
 static void esp8266_wifi_tx_done_timer(void *opaque)
 {
     Esp8266WifiState *s = ESP8266_WIFI(opaque);
@@ -400,6 +404,16 @@ static void esp8266_wifi_tx_done_timer(void *opaque)
      * last completed RX node, and the SDK copies it into a global pointer that
      * must stay non-NULL (see the dev 1162 assert). */
     esp8266_wifi_raise_status(s->ms, ESP8266_WIFI_TX_STATUS);
+    if (!s->tx_entry && s->tx_pending_count) {
+        esp8266_wifi_start_next_tx(s);
+    }
+}
+
+static void esp8266_wifi_tx_start_timer(void *opaque)
+{
+    Esp8266WifiState *s = ESP8266_WIFI(opaque);
+
+    esp8266_wifi_start_next_tx(s);
 }
 
 static void esp8266_wifi_tx_complete(void *opaque)
@@ -434,6 +448,9 @@ static const EspWifiNetOps esp8266_wifi_net_ops = {
 #define ESP8266_LMAC_AC_OFF       4
 #define ESP8266_ESF_DATA_OFF      0x10
 #define ESP8266_ESF_LEN_OFF       0x14   /* u16 header length, u16 body length */
+/* TX queue descriptor word: bits 0-11 hold the frame length, bits 12-15
+ * carry descriptor flags/metadata (e.g. 0xb000 on authentication frames). */
+#define ESP8266_TX_DESC_LEN_MASK  0x00000fff
 
 static bool esp8266_lmac_find_table(Esp8266WifiState *s)
 {
@@ -478,16 +495,103 @@ static bool esp8266_lmac_find_table(Esp8266WifiState *s)
     return true;
 }
 
+static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
+                                            uint32_t entry, unsigned ac,
+                                            uint32_t expected_len)
+{
+    uint32_t esf, frame_addr, len;
+    uint8_t lmac_state, active_state = 0;
+    mac80211_frame *frame;
+    uint16_t hdr_len, body_len;
+
+    esf = esp8266_wifi_ld32(entry);
+    frame_addr = esp8266_wifi_ld32(esf + ESP8266_ESF_DATA_OFF);
+    address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF,
+                       MEMTXATTRS_UNSPECIFIED, &hdr_len, 2);
+    address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF + 2,
+                       MEMTXATTRS_UNSPECIFIED, &body_len, 2);
+    hdr_len = le16_to_cpu(hdr_len);
+    body_len = le16_to_cpu(body_len);
+    len = (uint32_t)hdr_len + body_len;
+
+    if (esf < 0x3ffe8000 || esf >= 0x40000000 ||
+        frame_addr < 0x3ffe8000 || frame_addr >= 0x40000000 ||
+        len != expected_len || len < IEEE80211_HEADER_SIZE ||
+        len > IEEE80211_HEADER_SIZE + 2316) {
+        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: rejected queued frame "
+                      "entry=0x%08x esf=0x%08x frame=0x%08x len=%u expected=%u\n",
+                      entry, esf, frame_addr, len, expected_len);
+        return;
+    }
+    frame = g_malloc0(sizeof(*frame));
+    address_space_read(&address_space_memory, frame_addr,
+                       MEMTXATTRS_UNSPECIFIED, frame, len);
+    frame->frame_length = len;
+    frame->next_frame = NULL;
+    qemu_log_mask(LOG_UNIMP,
+                  "esp8266-wifi: guest TX type=%u subtype=%u len=%u DA=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  frame->frame_control.type, frame->frame_control.sub_type,
+                  len, frame->destination_address[0],
+                  frame->destination_address[1],
+                  frame->destination_address[2],
+                  frame->destination_address[3],
+                  frame->destination_address[4],
+                  frame->destination_address[5]);
+    s->tx_entry = entry;
+    s->tx_ac = ac;
+    /* lmacIsActive() gates lmacProcessTxSuccess(). In this SDK image its
+     * state byte is 0x30 bytes before the dynamically located TX table;
+     * the hardware TX kick transitions the idle sentinel (8) to active. */
+    address_space_read(&address_space_memory, s->lmac_table - 0x30,
+                       MEMTXATTRS_UNSPECIFIED, &lmac_state, 1);
+    if (lmac_state >= 8) {
+        address_space_write(&address_space_memory, s->lmac_table - 0x30,
+                            MEMTXATTRS_UNSPECIFIED, &active_state, 1);
+    }
+    esp_wifi_net_handle_frame(&s->net, frame);
+    /* WDEV TX-start status dispatches lmacProcessTXStartData, which
+     * transitions the LMAC entry from queued to in-flight and installs
+     * the active exchange context needed by the later success event. */
+    s->ms->wdev.reg[0x0c84 / 4] = (ac & 0xf) << 12;
+    qemu_log_mask(LOG_UNIMP,
+                  "esp8266-wifi: TX start ac=%u lmac_state=%u->%u status=0x%08x\n",
+                  ac, lmac_state, lmac_state >= 8 ? active_state : lmac_state,
+                  (uint32_t)ESP8266_WIFI_TX_START_STATUS);
+    esp8266_wifi_raise_status(s->ms, ESP8266_WIFI_TX_START_STATUS);
+    g_free(frame);
+}
+
+static void esp8266_wifi_start_next_tx(Esp8266WifiState *s)
+{
+    uint32_t entry, len;
+    unsigned ac, idx;
+
+    if (s->tx_entry || !s->tx_pending_count) {
+        return;
+    }
+    if (s->lmac_table >= 0x30 &&
+        esp8266_wifi_ld32(s->lmac_table - 0x30 + 40)) {
+        timer_mod(s->tx_start_timer,
+                  getQemu_ns() + ESP8266_WIFI_TX_START_GAP_NS);
+        return;
+    }
+    idx = s->tx_pending_head;
+    entry = s->tx_pending_entry[idx];
+    ac = s->tx_pending_ac[idx];
+    len = s->tx_pending_len[idx];
+    s->tx_pending_head = (idx + 1) % ESP8266_WIFI_TX_PENDING_MAX;
+    s->tx_pending_count--;
+    esp8266_wifi_start_queued_frame(s, entry, ac, len);
+}
+
 /* Hand the frame queued by lmacTxFrame() on hardware AC "ac" to the AP
  * model. Returns false (frame dropped) when the queue state does not match. */
 static bool esp8266_wifi_send_queued_frame(Esp8266WifiState *s, unsigned ac,
                                            uint32_t expected_len)
 {
     uint32_t q, entry, esf, frame_addr, len;
-    uint8_t lmac_state, active_state = 0;
-    mac80211_frame *frame;
+    unsigned idx;
     uint16_t hdr_len, body_len;
-    bool sent = false;
 
     if (!s->lmac_table_searched) {
         s->lmac_table_searched = true;
@@ -496,7 +600,8 @@ static bool esp8266_wifi_send_queued_frame(Esp8266WifiState *s, unsigned ac,
     if (!s->lmac_table) {
         return false;
     }
-    for (q = 0; q < ESP8266_LMAC_MAX_QUEUES && !sent; q++) {
+    expected_len &= ESP8266_TX_DESC_LEN_MASK;
+    for (q = 0; q < ESP8266_LMAC_MAX_QUEUES; q++) {
         uint8_t hw_ac, flag;
 
         entry = s->lmac_table + q * ESP8266_LMAC_ENTRY_SIZE;
@@ -526,45 +631,20 @@ static bool esp8266_wifi_send_queued_frame(Esp8266WifiState *s, unsigned ac,
                           q, esf, frame_addr, len, expected_len);
             continue;
         }
-        frame = g_malloc0(sizeof(*frame));
-        address_space_read(&address_space_memory, frame_addr,
-                           MEMTXATTRS_UNSPECIFIED, frame, len);
-        frame->frame_length = len;
-        frame->next_frame = NULL;
-        qemu_log_mask(LOG_UNIMP,
-                      "esp8266-wifi: guest TX type=%u subtype=%u len=%u DA=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                      frame->frame_control.type, frame->frame_control.sub_type,
-                      len, frame->destination_address[0],
-                      frame->destination_address[1],
-                      frame->destination_address[2],
-                      frame->destination_address[3],
-                      frame->destination_address[4],
-                      frame->destination_address[5]);
-        s->tx_entry = entry;
-        s->tx_ac = ac;
-        /* lmacIsActive() gates lmacProcessTxSuccess(). In this SDK image its
-         * state byte is 0x30 bytes before the dynamically located TX table;
-         * the hardware TX kick transitions the idle sentinel (8) to active. */
-        address_space_read(&address_space_memory, s->lmac_table - 0x30,
-                           MEMTXATTRS_UNSPECIFIED, &lmac_state, 1);
-        if (lmac_state >= 8) {
-            address_space_write(&address_space_memory, s->lmac_table - 0x30,
-                                MEMTXATTRS_UNSPECIFIED, &active_state, 1);
+        if (s->tx_pending_count >= ESP8266_WIFI_TX_PENDING_MAX) {
+            qemu_log_mask(LOG_UNIMP, "esp8266-wifi: TX pending queue full\n");
+            return false;
         }
-        esp_wifi_net_handle_frame(&s->net, frame);
-        /* WDEV TX-start status dispatches lmacProcessTXStartData, which
-         * transitions the LMAC entry from queued to in-flight and installs
-         * the active exchange context needed by the later success event. */
-        s->ms->wdev.reg[0x0c84 / 4] = (ac & 0xf) << 12;
-        qemu_log_mask(LOG_UNIMP,
-                      "esp8266-wifi: TX start ac=%u lmac_state=%u->%u status=0x%08x\n",
-                      ac, lmac_state, lmac_state >= 8 ? active_state : lmac_state,
-                      (uint32_t)ESP8266_WIFI_TX_START_STATUS);
-        esp8266_wifi_raise_status(s->ms, ESP8266_WIFI_TX_START_STATUS);
-        g_free(frame);
-        sent = true;
+        idx = (s->tx_pending_head + s->tx_pending_count) %
+              ESP8266_WIFI_TX_PENDING_MAX;
+        s->tx_pending_entry[idx] = entry;
+        s->tx_pending_ac[idx] = ac;
+        s->tx_pending_len[idx] = expected_len;
+        s->tx_pending_count++;
+        esp8266_wifi_start_next_tx(s);
+        return true;
     }
-    return sent;
+    return false;
 }
 
 static void esp8266_wifi_txq_write(Esp8266MachineState *ms, hwaddr reg,
@@ -604,6 +684,8 @@ static void esp8266_wifi_realize(DeviceState *dev, Error **errp)
                   ESP8266_WIFI_RX_HDR_SIZE, ESP8266_WIFI_RX_HDR_SIZE);
     s->tx_complete_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                         esp8266_wifi_tx_done_timer, s);
+    s->tx_start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                     esp8266_wifi_tx_start_timer, s);
     memcpy(s->net.macaddr, s->conf.macaddr.a, sizeof(s->net.macaddr));
     esp_wifi_net_init(&s->net, dev, &s->conf, &esp8266_wifi_net_ops, s);
     /* Placeholder until the ESP8266 channel register is decoded; the
@@ -617,6 +699,8 @@ static void esp8266_wifi_unrealize(DeviceState *dev)
 
     timer_free(s->tx_complete_timer);
     s->tx_complete_timer = NULL;
+    timer_free(s->tx_start_timer);
+    s->tx_start_timer = NULL;
     esp_wifi_net_cleanup(&s->net);
 }
 
@@ -625,7 +709,10 @@ static void esp8266_wifi_reset(DeviceState *dev)
     Esp8266WifiState *s = ESP8266_WIFI(dev);
 
     timer_del(s->tx_complete_timer);
+    timer_del(s->tx_start_timer);
     s->tx_entry = 0;
+    s->tx_pending_head = 0;
+    s->tx_pending_count = 0;
     esp_wifi_net_reset(&s->net);
     s->net.channel = 1;
 }
@@ -705,6 +792,11 @@ static void esp8266_wdev_write(void *opaque, hwaddr addr, uint64_t value,
         esp8266_wifi_txq_write(ms, reg_addr, value);
     }
 
+    if (addr == 0x6c && size == 4) {
+        qemu_log_mask(LOG_UNIMP,
+                      "esp8266-wdev-ch: value=0x%08" PRIx64
+                      " pc=0x%08x\n", value, ms->cpu->env.pc);
+    }
     qemu_log_mask(LOG_UNIMP,
                   "esp8266-wdev: write addr=0x%04" HWADDR_PRIx
                   " size=%u value=0x%08" PRIx64 "\n",
@@ -755,7 +847,8 @@ static void esp8266_wifi_rf_write(void *opaque, hwaddr addr, uint64_t value,
     ms->wdev.rf_access_count[addr / 4]++;
     qemu_log_mask(LOG_UNIMP,
                   "esp8266-wifi-rf: write addr=0x%02" HWADDR_PRIx
-                  " value=0x%08" PRIx64 "\n", addr, value);
+                  " value=0x%08" PRIx64 " pc=0x%08x\n", addr, value,
+                  ms->cpu->env.pc);
 }
 
 static const MemoryRegionOps esp8266_wifi_rf_ops = {
