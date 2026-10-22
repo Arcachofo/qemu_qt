@@ -82,7 +82,7 @@ static void esp32c3_uart_set_rx_timeout(ESP32C3UARTState *s)
 {
     if (s->rx_timeout_enabled && s->rx_timeout_threshold &&
         fifo8_num_used(&s->rx_fifo) && s->baud_rate) {
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t now = getQemu_ns();
         uint64_t timeout_ns = (uint64_t)s->rx_timeout_threshold *
                               NANOSECONDS_PER_SECOND / s->baud_rate;
         timer_mod_ns(&s->rx_timeout_timer, now + MAX(timeout_ns, 1));
@@ -146,7 +146,7 @@ static void esp32c3_uart_start_tx(ESP32C3UARTState *s)
         uint64_t base = s->iomem.addr & 0x000fffff;
         writeReg(base + A_ESP32C3_UART_FIFO, fifo8_peek(&s->tx_fifo));
     }
-    timer_mod_ns(&s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+    timer_mod_ns(&s->tx_timer, getQemu_ns() +
                                MAX(s->frame_time_ns, 1));
 }
 

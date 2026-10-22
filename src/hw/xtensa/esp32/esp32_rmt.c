@@ -5,6 +5,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "sysemu/sysemu.h"
@@ -21,7 +22,7 @@
 static void restart_timer(Esp32RmtState *s, int channel)
 {
     timer_mod_anticipate_ns(&s->rmt_timer,
-                            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            getQemu_ns() +
                             1250 * s->txlim[channel]);
 }
 

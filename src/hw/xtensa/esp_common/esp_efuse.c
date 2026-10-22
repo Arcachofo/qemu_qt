@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -313,7 +314,7 @@ static void esp_efuse_timer_cb(void *opaque)
  */
 static void esp_efuse_op_timer_start(ESPEfuseState *s)
 {
-    const uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const uint64_t ns_now = getQemu_ns();
     const uint64_t interval_ns = EFUSE_OPERATION_DELAY_US * 1000;
     timer_mod_anticipate_ns(&s->op_timer, ns_now + interval_ns);
 }

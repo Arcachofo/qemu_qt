@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -105,7 +106,7 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
     case A_RTC_CNTL_TIME_UPDATE:
         if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
             s->time_reg = muldiv64(
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns,
+                getQemu_ns() - s->time_base_ns,
                 s->rtc_slowclk_freq, NANOSECONDS_PER_SECOND);
         }
         break;
@@ -181,7 +182,7 @@ static void esp32_rtc_cntl_reset(DeviceState *dev)
 {
     Esp32RtcCntlState *s = ESP32_RTC_CNTL(dev);
 
-    s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->time_base_ns = getQemu_ns();
 }
 
 static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)

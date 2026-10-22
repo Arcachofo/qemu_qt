@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -31,7 +32,7 @@
  * @brief Update the value of a counter according the QEMU virtual timer.
  */
 static void esp_systimer_update_counter(ESPSysTimerCounter *counter) {
-    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const int64_t now = getQemu_ns();
     const int64_t elapsed_ns = now - counter->base;
     const int64_t ticks = (elapsed_ns * (ESP_SYSTIMER_CNT_CLK / 1000000)) / 1000;
     counter->value = (counter->value + ticks) & ESP_SYSTIMER_52BIT_MASK;
@@ -55,7 +56,7 @@ static void esp_systimer_set_irqs(ESPSysTimerState *s)
 
 static void esp_systimer_notify(ESPSysTimerComp* comparator)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t now = getQemu_ns();
 #if SYSTIMER_DEBUG
     static int64_t previous = 0;
     info_report("Elapsed since last interrupt %ld ns\n", now - previous);
@@ -147,7 +148,7 @@ static void esp_systimer_comparator_reprogram(ESPSysTimerComp* comparator)
     }
 
     /* Calculate the number of ns the counter will take to reach the absolute count */
-    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const int64_t now = getQemu_ns();
     const int64_t target_ns = now + TICKS_TO_NS(diff);
     comparator->expire_time = target_ns;
     timer_mod_ns(&comparator->qtimer, target_ns);

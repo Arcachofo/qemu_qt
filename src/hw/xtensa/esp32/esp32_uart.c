@@ -62,7 +62,7 @@ void esp32_uart_update_irq(ESP32UARTState *s)
 void esp32_uart_set_rx_timeout(ESP32UARTState *s)
 {
     if (s->rx_tout_ena && fifo8_num_used(&s->rx_fifo) && s->baud_rate) {
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t now = getQemu_ns();
         int64_t timeout_ns = (int64_t)s->rx_tout_thres *
                              NANOSECONDS_PER_SECOND / s->baud_rate;
         timer_mod_ns(&s->rx_timeout_timer, now + timeout_ns);

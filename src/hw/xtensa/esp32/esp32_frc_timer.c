@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -52,7 +53,7 @@ static void esp32_frc_timer_update_alarm(Esp32FrcTimerState *s, uint64_t ticks_a
 static void esp32_frc_timer_cb(void *opaque)
 {
     Esp32FrcTimerState *s = ESP32_FRC_TIMER(opaque);
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     uint32_t count_now = esp32_frc_timer_get_count(s, ns_now);
     trace_esp32_frc_timer_cb(ns_now, count_now);
 
@@ -71,7 +72,7 @@ static void esp32_frc_timer_cb(void *opaque)
 static void esp32_frc_timer_update_config(Esp32FrcTimerState *s,
                                           bool enable, bool level_int, bool autoload, int prescaler)
 {
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     uint32_t count_now = esp32_frc_timer_get_count(s, ns_now);
     trace_esp32_frc_timer_update_config(ns_now, count_now, enable, level_int, autoload, prescaler);
 
@@ -110,7 +111,7 @@ static uint64_t esp32_frc_timer_read(void *opaque, hwaddr addr, unsigned int siz
         r = FIELD_DP32(r, FRC_TIMER_CTRL, STATUS, s->level_int_status);
         break;
     case A_FRC_TIMER_COUNT: {
-        uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t ns_now = getQemu_ns();
         r = (uint32_t) esp32_frc_timer_get_count(s, ns_now);
         break;
     }
@@ -138,7 +139,7 @@ static void esp32_frc_timer_write(void *opaque, hwaddr addr,
         break;
     case A_FRC_TIMER_LOAD:
         s->load_reg = value;
-        s->ns_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->ns_base = getQemu_ns();
         s->count_base = value;
         break;
     case A_FRC_TIMER_CTRL: {
@@ -157,7 +158,7 @@ static void esp32_frc_timer_write(void *opaque, hwaddr addr,
         break;
     }
     case A_FRC_TIMER_ALARM: {
-        uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t ns_now = getQemu_ns();
         uint32_t count_now = esp32_frc_timer_get_count(s, ns_now);
         s->alarm_reg = value;
         esp32_frc_timer_update_alarm(s, s->alarm_reg, count_now, ns_now);

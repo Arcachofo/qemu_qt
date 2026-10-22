@@ -8,6 +8,7 @@
  * (at your option) any later version.
  */
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -45,7 +46,7 @@ static inline uint64_t load_high(uint64_t reg, uint32_t high)
  */
 static int64_t esp32c3_virtual_counter_update(ESP32C3VirtualCounter *counter)
 {
-    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const int64_t now = getQemu_ns();
     const int64_t elapsed_ns = now - counter->base;
     const int64_t ticks = (elapsed_ns * (counter->frequency / 1000)) / 1000000;
     counter->value += ticks;
@@ -61,7 +62,7 @@ static inline QEMUTimer* esp32c3_virtual_counter_get_timer(ESP32C3VirtualCounter
 static void esp32c3_virtual_counter_alarm_in_ticks(ESP32C3VirtualCounter *counter, int64_t ticks)
 {
     int64_t delay_ns = (ticks * (1000000000UL / counter->frequency));
-    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const int64_t now = getQemu_ns();
     /* This function will reschedule the clock if it was already scheduled */
     counter->base = now;
     counter->value = 0;
@@ -75,7 +76,7 @@ static void esp32c3_virtual_counter_alarm_in_ticks(ESP32C3VirtualCounter *counte
  */
 static void esp32c3_virtual_counter_reenabled(ESP32C3VirtualCounter *counter)
 {
-    counter->base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    counter->base = getQemu_ns();
 }
 
 static void esp32c3_virtual_counter_reset(ESP32C3VirtualCounter* counter)

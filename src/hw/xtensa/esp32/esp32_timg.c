@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/simuliface.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -173,7 +174,7 @@ static void esp32_timg_write(void *opaque, hwaddr addr,
     case A_TIMG_T0UPDATE:
     case A_TIMG_T1UPDATE:
     case A_TIMG_LACTUPDATE: {
-        uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t ns_now = getQemu_ns();
         ts->last_val = esp32_timg_timer_get_count(ts, ns_now);
         break;
     }
@@ -190,7 +191,7 @@ static void esp32_timg_write(void *opaque, hwaddr addr,
     case A_TIMG_T0LOAD:
     case A_TIMG_T1LOAD:
     case A_TIMG_LACTLOAD: {
-        uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t ns_now = getQemu_ns();
         esp32_timg_timer_reload(ts, ns_now);
         break;
     }
@@ -344,7 +345,7 @@ static void esp32_timg_timer_cb(void *opaque)
 {
     Esp32TimgTimerState *ts = (Esp32TimgTimerState*) opaque;
     Esp32TimgState *s = ts->parent;
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
 
     TIMG_DEBUG_LOG("%s: TG%d ns=0x%llx\n", __func__, s->id, ns_now);
     uint32_t int_mask = 1 << (ts->int_type);
@@ -431,7 +432,7 @@ static uint32_t esp32_timg_timer_div_from_reg(uint32_t reg_val)
 
 static void esp32_timg_timer_update_config(Esp32TimgTimerState *ts)
 {
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     ts->count_base = esp32_timg_timer_get_count(ts, ns_now);
     ts->ns_base = ns_now;
 
@@ -506,7 +507,7 @@ static void esp32_timg_wdt_update_config(Esp32TimgWdtState *ws)
 {
     Esp32TimgState *s = ws->parent;
 
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     ws->count_base = esp32_timg_wdt_get_count(ws, ns_now);
     ws->ns_base = ns_now;
 
@@ -537,7 +538,7 @@ static void esp32_timg_wdt_update_config(Esp32TimgWdtState *ws)
 static void esp32_timg_wdt_feed(Esp32TimgWdtState *ws)
 {
     TIMG_DEBUG_LOG("%s TG%d\n", __func__, ws->parent->id);
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     ws->cur_stage = 0;
     ws->ns_base = ns_now;
     ws->count_base = 0;
@@ -587,7 +588,7 @@ static void esp32_timg_wdt_cb(void *opaque)
     }
 
     int next_stage = (ws->cur_stage + 1) % ESP32_TIMG_WDT_STAGE_COUNT;
-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t ns_now = getQemu_ns();
     ws->count_base = 0;
     ws->cur_stage = next_stage;
     ws->ns_base = ns_now;
