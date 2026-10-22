@@ -6,20 +6,73 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "hw/irq.h"
 #include "hw/xtensa/esp8266/esp8266_frc1.h"
 #include "qemu/timer.h"
+#include "system/simuliface.h"
 
 #define FRC1_LOAD       0x00
 #define FRC1_COUNT      0x04
 #define FRC1_CTRL       0x08
 #define FRC1_INT_CLEAR  0x0c
+#define FRC2_LOAD       0x20
+#define FRC2_COUNT      0x24
+#define FRC2_CTRL       0x28
+#define FRC2_INT        0x2c
+#define FRC2_ALARM      0x30
 #define FRC1_MASK       0x7fffff
+#define FRC2_PRESCALER  256
+
+/* Current FRC2 value without the LOAD offset (APB/256 ticks since t=0). */
+static uint32_t esp8266_frc2_ticks(Esp8266Frc1State *s, uint64_t now)
+{
+    return (uint32_t)muldiv64(now, s->apb_freq / FRC2_PRESCALER,
+                              NANOSECONDS_PER_SECOND);
+}
+
+static uint32_t esp8266_frc2_count(Esp8266Frc1State *s, uint64_t now)
+{
+    return esp8266_frc2_ticks(s, now) + s->frc2_offset;
+}
+
+static void esp8266_frc2_arm(Esp8266Frc1State *s)
+{
+    uint64_t now = getQemu_ns();
+
+    timer_del(&s->frc2_timer);
+    if (!s->frc2_alarm_armed) {
+        return;
+    }
+    /* Equality match on a free-running up-counter: the alarm fires when the
+     * count reaches the alarm value (a value already reached fires on the
+     * next tick, after a full wrap-around). */
+    uint32_t delta = s->frc2_alarm - esp8266_frc2_count(s, now);
+    if (delta == 0) {
+        delta = 1;
+    }
+    timer_mod(&s->frc2_timer,
+              now + muldiv64((uint64_t)delta * FRC2_PRESCALER,
+                             NANOSECONDS_PER_SECOND, s->apb_freq));
+}
+
+static void esp8266_frc2_cb(void *opaque)
+{
+    Esp8266Frc1State *s = ESP8266_FRC1(opaque);
+
+    s->frc2_alarm_armed = false;
+    s->frc2_int_pending = true;
+    if (s->frc2_ctrl & BIT(0)) {
+        qemu_irq_raise(s->irq2);      /* level */
+    } else {
+        qemu_irq_pulse(s->irq2);      /* edge */
+    }
+}
 
 static uint64_t esp8266_frc1_ticks_to_ns(Esp8266Frc1State *s,
                                          uint32_t ticks)
 {
-    return muldiv64(ticks, NANOSECONDS_PER_SECOND * s->prescaler,
+    return muldiv64((uint64_t)ticks * s->prescaler, NANOSECONDS_PER_SECOND,
                     s->apb_freq);
 }
 
@@ -38,7 +91,7 @@ static uint32_t esp8266_frc1_count(Esp8266Frc1State *s, uint64_t now)
 static void esp8266_frc1_arm(Esp8266Frc1State *s, uint32_t count)
 {
     s->count_base = count & FRC1_MASK;
-    s->ns_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->ns_base = getQemu_ns();
     timer_del(&s->timer);
     if (s->enabled && s->count_base) {
         timer_mod(&s->timer,
@@ -51,7 +104,7 @@ static void esp8266_frc1_cb(void *opaque)
     Esp8266Frc1State *s = ESP8266_FRC1(opaque);
 
     s->count_base = 0;
-    s->ns_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->ns_base = getQemu_ns();
     s->interrupt_pending = true;
     if (s->level_interrupt) {
         qemu_irq_raise(s->irq);
@@ -74,7 +127,7 @@ static uint64_t esp8266_frc1_read(void *opaque, hwaddr addr,
         return s->load;
     case FRC1_COUNT:
         return esp8266_frc1_count(s,
-                                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                                  getQemu_ns());
     case FRC1_CTRL: {
         uint32_t divider = s->prescaler == 1 ? 0 :
                            s->prescaler == 16 ? 1 : 2;
@@ -82,6 +135,18 @@ static uint64_t esp8266_frc1_read(void *opaque, hwaddr addr,
                (s->autoreload ? (1u << 6) : 0) |
                (s->enabled ? (1u << 7) : 0);
     }
+    case FRC2_LOAD:
+        return 0;
+    case FRC2_COUNT:
+        /* FRC2 is the free-running clock used by the SDK timer queue
+         * (NOW() in eagle_soc.h). It runs from APB_CLK/256. */
+        return esp8266_frc2_count(s, getQemu_ns());
+    case FRC2_CTRL:
+        return s->frc2_ctrl;
+    case FRC2_INT:
+        return s->frc2_int_pending ? 1 : 0;
+    case FRC2_ALARM:
+        return s->frc2_alarm;
     case FRC1_INT_CLEAR:
     default:
         return 0;
@@ -100,7 +165,7 @@ static void esp8266_frc1_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case FRC1_CTRL: {
         uint32_t count = esp8266_frc1_count(
-            s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            s, getQemu_ns());
         uint32_t divider = (value >> 2) & 3;
         s->prescaler = divider == 0 ? 1 : divider == 1 ? 16 : 256;
         s->level_interrupt = value & 1;
@@ -112,6 +177,26 @@ static void esp8266_frc1_write(void *opaque, hwaddr addr, uint64_t value,
     case FRC1_INT_CLEAR:
         s->interrupt_pending = false;
         qemu_irq_lower(s->irq);
+        break;
+    case FRC2_LOAD: {
+        uint64_t now = getQemu_ns();
+        s->frc2_offset = (uint32_t)value - esp8266_frc2_ticks(s, now);
+        esp8266_frc2_arm(s);
+        break;
+    }
+    case FRC2_CTRL:
+        s->frc2_ctrl = value;
+        break;
+    case FRC2_INT:
+        s->frc2_int_pending = false;
+        qemu_irq_lower(s->irq2);
+        break;
+    case FRC2_ALARM:
+        s->frc2_alarm = value;
+        s->frc2_alarm_armed = true;
+        esp8266_frc2_arm(s);
+        qemu_log_mask(LOG_UNIMP, "esp8266-frc2: alarm=0x%08x ctrl=0x%02x\n",
+                      s->frc2_alarm, s->frc2_ctrl);
         break;
     default:
         break;
@@ -132,10 +217,17 @@ static void esp8266_frc1_reset(DeviceState *dev)
 
     timer_del(&s->timer);
     qemu_irq_lower(s->irq);
+    timer_del(&s->frc2_timer);
+    qemu_irq_lower(s->irq2);
+    s->frc2_offset = 0;
+    s->frc2_ctrl = 0;
+    s->frc2_alarm = 0;
+    s->frc2_alarm_armed = false;
+    s->frc2_int_pending = false;
     s->load = 0;
     s->count_base = 0;
     s->prescaler = 1;
-    s->ns_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->ns_base = getQemu_ns();
     s->enabled = false;
     s->autoreload = false;
     s->level_interrupt = false;
@@ -148,10 +240,12 @@ static void esp8266_frc1_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
     memory_region_init_io(&s->iomem, obj, &esp8266_frc1_ops, s,
-                          TYPE_ESP8266_FRC1, 0x10);
+                          TYPE_ESP8266_FRC1, 0x34);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
+    sysbus_init_irq(sbd, &s->irq2);
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, esp8266_frc1_cb, s);
+    timer_init_ns(&s->frc2_timer, QEMU_CLOCK_VIRTUAL, esp8266_frc2_cb, s);
     s->apb_freq = 80000000;
 }
 

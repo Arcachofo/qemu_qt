@@ -33,6 +33,8 @@
 #include "exec/exec-all.h"
 #include "qemu/atomic.h"
 #include "qemu/timer.h"
+#include "qemu/log.h"
+#include "exec/address-spaces.h"
 
 #ifndef CONFIG_USER_ONLY
 
@@ -44,6 +46,100 @@ void HELPER(update_ccount)(CPUXtensaState *env)
     env->ccount_time = now;
     env->sregs[CCOUNT] = env->ccount_base +
         (uint32_t)clock_ns_to_ticks(cpu->clock, now - env->time_base);
+}
+
+void HELPER(trace_intenable)(CPUXtensaState *env, uint32_t pc, uint32_t v)
+{
+    qemu_log_mask(LOG_UNIMP, "xtensa-intenable: pc=0x%08x INTENABLE "
+                  "0x%08x -> 0x%08x INTSET=0x%08x PS=0x%08x\n", pc,
+                  env->sregs[INTENABLE], v, env->sregs[INTSET],
+                  env->sregs[PS]);
+}
+
+void HELPER(trace_fiq_pc)(CPUXtensaState *env, uint32_t pc)
+{
+    static uint64_t hits;
+
+    hits++;
+    /* Log the first 32 instructions in wDev_ProcessFiq in full, then sample
+     * the program counter every 65536 instructions while it runs. */
+    if (pc == 0x40102ddc) {
+        /* Inputs of the NULL check at 0x40102fd3: global ptr at 0x3ff20014
+         * and the enable flag byte at 0x3ffe98d5. */
+        uint32_t gptr = 0;
+        uint8_t flag = 0;
+
+        address_space_read(&address_space_memory, 0x3ff20014,
+                           MEMTXATTRS_UNSPECIFIED, &gptr, sizeof(gptr));
+        address_space_read(&address_space_memory, 0x3ffe98d5,
+                           MEMTXATTRS_UNSPECIFIED, &flag, sizeof(flag));
+        gptr = le32_to_cpu(gptr);
+
+        qemu_log_mask(LOG_UNIMP, "xtensa-fiq-entry: hits=%" PRIu64 " "
+                      "PS=0x%08x INTENABLE=0x%08x INTSET=0x%08x "
+                      "ptr3ff20014=0x%08x flag98d5=%u\n", hits,
+                      env->sregs[PS], env->sregs[INTENABLE],
+                      env->sregs[INTSET], gptr, flag);
+    } else if (hits <= 32 || (hits & 0xffff) == 0) {
+        qemu_log_mask(LOG_UNIMP, "xtensa-fiq: hits=%" PRIu64 " pc=0x%08x "
+                      "PS=0x%08x INTENABLE=0x%08x INTSET=0x%08x\n", hits, pc,
+                      env->sregs[PS], env->sregs[INTENABLE],
+                      env->sregs[INTSET]);
+    }
+}
+
+static const struct {
+    uint32_t pc;
+    const char *name;
+} esp_trace_fns[] = {
+    { 0x4021e6c8, "scan_start" },
+    { 0x4021e988, "scan_cancel" },
+    { 0x4021edcc, "scan_connect_state" },
+    { 0x4021f250, "scan_parse_beacon" },
+    { 0x4021f648, "sta_status_set" },
+    { 0x4021fa40, "sta_input" },
+    { 0x40101e54, "pp_post" },
+    { 0x40101ed4, "pp_post2" },
+    { 0x40100148, "ets_post" },
+    { 0x40105120, "lmacRxDone" },
+    { 0x40103394, "AppendRxBlocks.callx1" },
+    { 0x401034d6, "AppendRxBlocks.callx2" },
+    { 0x40103587, "AppendRxBlocks.callx3" },
+    { 0x40000dd0, "ets_task" },
+    { 0x40000e04, "ets_run" },
+    { 0x40000e24, "ets_post_rom" },
+    { 0x4023b7e0, "system_os_task" },
+};
+
+bool esp_trace_fn_pc(uint32_t pc)
+{
+    for (size_t i = 0; i < sizeof(esp_trace_fns) / sizeof(esp_trace_fns[0]); i++) {
+        if (esp_trace_fns[i].pc == pc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void HELPER(trace_fn)(CPUXtensaState *env, uint32_t pc)
+{
+    for (size_t i = 0; i < sizeof(esp_trace_fns) / sizeof(esp_trace_fns[0]); i++) {
+        if (esp_trace_fns[i].pc == pc) {
+            qemu_log_mask(LOG_UNIMP, "xtensa-fn: %s a0=0x%08x a2=0x%08x "
+                          "a3=0x%08x a4=0x%08x PS=0x%08x INTENABLE=0x%08x\n",
+                          esp_trace_fns[i].name, env->regs[0], env->regs[2],
+                          env->regs[3], env->regs[4], env->sregs[PS],
+                          env->sregs[INTENABLE]);
+        }
+    }
+}
+
+void HELPER(trace_l1_entry)(CPUXtensaState *env, uint32_t pc)
+{
+    qemu_log_mask(LOG_UNIMP, "xtensa-l1: entry pc=0x%08x INTSET=0x%08x "
+                  "INTENABLE=0x%08x PS=0x%08x EPC1=0x%08x\n", pc,
+                  env->sregs[INTSET], env->sregs[INTENABLE],
+                  env->sregs[PS], env->sregs[EPC1]);
 }
 
 void HELPER(wsr_ccount)(CPUXtensaState *env, uint32_t v)

@@ -17,6 +17,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/xtensa/esp8266/esp8266_gpio.h"
+#include "system/simuliface.h"
 
 #define ESP8266_GPIO_PINS 17
 #define ESP8266_GPIO_MASK 0x1FFFF
@@ -31,6 +32,7 @@
 #define GPIO_IN           0x18
 #define GPIO_STATUS       0x1C
 #define GPIO_STRAP        0x20
+#define GPIO_BRIDGE_BASE  0x300
 
 static uint64_t esp8266_gpio_read(void *opaque, hwaddr addr, unsigned int size)
 {
@@ -40,7 +42,10 @@ static uint64_t esp8266_gpio_read(void *opaque, hwaddr addr, unsigned int size)
     switch (addr) {
     case GPIO_OUT:      r = gpioS->gpio_out;      break;
     case GPIO_ENABLE:   r = gpioS->gpio_enable;   break;
-    case GPIO_IN:       r = gpioS->gpio_in;       break;
+    case GPIO_IN:
+        gpioS->gpio_in = readReg(GPIO_BRIDGE_BASE + GPIO_IN) & ESP8266_GPIO_MASK;
+        r = gpioS->gpio_in;
+        break;
     case GPIO_STATUS:   r = gpioS->gpio_status;   break;
     case GPIO_STRAP:    r = gpioS->strap_mode;    break;
     case 0x80:          r = gpioS->user_entry;
@@ -58,25 +63,32 @@ static void esp8266_gpio_write(void *opaque, hwaddr addr, uint64_t value,
 {
     Esp8266GpioState *gpioS = ESP8266_GPIO(opaque);
     uint32_t val = value & ESP8266_GPIO_MASK;
-
+//printf("esp8266_gpio_write\n");
     switch (addr) {
     case GPIO_OUT:
         gpioS->gpio_out = val;
+        //printf("esp8266_gpio_write GPIO_OUT\n");
+        writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
     case GPIO_OUT_SET:
         gpioS->gpio_out |= val;
+        writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
     case GPIO_OUT_CLEAR:
         gpioS->gpio_out &= ~val;
+        writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
     case GPIO_ENABLE:
         gpioS->gpio_enable = val;
+        writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
     case GPIO_ENABLE_SET:
         gpioS->gpio_enable |= val;
+        writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
     case GPIO_ENABLE_CLEAR:
         gpioS->gpio_enable &= ~val;
+        writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
     case GPIO_STATUS:
         gpioS->gpio_status &= ~val;

@@ -33,21 +33,33 @@
 #include "qemu/error-report.h"
 #include "net/net.h"
 #include "qemu/timer.h"
+#include "system/simuliface.h"
 
-#include "hw/irq.h"
-#include "hw/xtensa/esp32/esp32_wifi.h"
-#include "hw/xtensa/esp32/esp32_phya.h"
+#include "hw/xtensa/esp_common/esp_wifi_net.h"
 #include "net/wifi-ap-options.h"
-#include "esp32_wlan.h"
-#include "esp32_wlan_packet.h"
+#include "hw/xtensa/esp_common/esp_wifi_packet.h"
 
 // 50ms between beacons
-#define BEACON_TIME 500000000
+#define BEACON_TIME 100000000
 #define INTER_FRAME_TIME 5000000
 #define WAIT_ACK_TIMEOUT 10000000
 #define DEBUG 0
 #define ENABLE_BEACON 1
 #define DEBUG_DUMPFRAMES 0
+
+static bool esp_wifi_trace_enabled(void)
+{
+    return false;
+}
+
+#define WIFI_TRACE(...) do { \
+    if (esp_wifi_trace_enabled()) { \
+        fprintf(stderr, "[esp-wifi-net] "); \
+        fprintf(stderr, __VA_ARGS__); \
+        fputc('\n', stderr); \
+        fflush(stderr); \
+    } \
+} while (0)
 #define DEBUG_WIRESHARK_IMPORT 0
 
 // color defines
@@ -171,7 +183,7 @@ static void load_configured_access_points(void)
 static void Esp32_WLAN_beacon_timer(void *opaque)
 { 
     struct mac80211_frame *frame;
-    Esp32WifiState *s = (Esp32WifiState *)opaque;
+    EspWifiNetState *s = opaque;
 
     load_configured_access_points();
 
@@ -180,9 +192,10 @@ static void Esp32_WLAN_beacon_timer(void *opaque)
       if(s->ap_state!=Esp32_WLAN__STATE_STA_ASSOCIATED) {
         for(int i=0;i<nb_aps;i++){
           int ap = (i + s->beacon_ap)%nb_aps;
-          if (access_points[ap].channel==esp32_wifi_channel) {
+          if (access_points[ap].channel==s->channel) {
               memcpy(s->ap_macaddr,access_points[ap].mac_address,6);
-              frame = Esp32_WLAN_create_beacon_frame(&access_points[ap]);
+              frame = Esp32_WLAN_create_beacon_frame(&access_points[ap],
+                                                     getQemu_ns() / 1000);
               Esp32_WLAN_init_ap_frame(s, frame);
               Esp32_WLAN_insert_frame(s, frame);
               break;
@@ -191,12 +204,12 @@ static void Esp32_WLAN_beacon_timer(void *opaque)
         s->beacon_ap=(s->beacon_ap+1)%nb_aps;
       } 
     }
-    timer_mod(s->beacon_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + BEACON_TIME);
+    timer_mod(s->beacon_timer, getQemu_ns() + BEACON_TIME);
 }
 
 static void Esp32_WLAN_inject_timer(void *opaque)
 {
-    Esp32WifiState *s = (Esp32WifiState *)opaque;
+    EspWifiNetState *s = opaque;
     struct mac80211_frame *frame;
 
     frame = s->inject_queue;
@@ -204,13 +217,19 @@ static void Esp32_WLAN_inject_timer(void *opaque)
         // remove from queue
         s->inject_queue_size--;
         s->inject_queue = frame->next_frame;
-        Esp32_sendFrame(s, (void *)frame, frame->frame_length,frame->signal_strength);
+        /* Preserve the existing drop policy when no guest RX buffer is ready. */
+        bool delivered = s->ops->receive_frame(s->opaque, frame,
+                                                frame->frame_length,
+                                                frame->signal_strength);
+        WIFI_TRACE("RX to guest type=%u subtype=%u len=%u channel=%d state=%u delivered=%u",
+                   frame->frame_control.type, frame->frame_control.sub_type,
+                   frame->frame_length, s->channel, s->ap_state, delivered);
         free(frame);
     }
     if (s->inject_queue_size > 0) {
         // there are more packets... schedule
         // the timer for sending them as well
-        timer_mod(s->inject_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + INTER_FRAME_TIME);
+        timer_mod(s->inject_timer, getQemu_ns() + INTER_FRAME_TIME);
     } else {
         // we wait until a new packet schedules
         // us again
@@ -221,9 +240,9 @@ static void Esp32_WLAN_inject_timer(void *opaque)
 
 static void Esp32_WLAN_Wait_ACk_timer(void *opaque)
 {
-    Esp32WifiState *s = (Esp32WifiState *)opaque;
+    EspWifiNetState *s = opaque;
 
-    Esp32_WLAN_frame_delivered(s);
+    s->ops->tx_complete(s->opaque);
 }
 
 static void macprint(const uint8_t *p, const char * name) {
@@ -399,14 +418,14 @@ static void infoprint(struct mac80211_frame *frame) {
     }
 }
 
-void Esp32_WLAN_insert_frame(Esp32WifiState *s, struct mac80211_frame *frame)
+void Esp32_WLAN_insert_frame(EspWifiNetState *s, struct mac80211_frame *frame)
 {
     struct mac80211_frame *i_frame;
 
     insertCRC(frame);
     if(DEBUG) {
         ANSI_FG_HCOLOR(GREEN);
-        printf("---------------\n>IN Send Frame type:%d subtype:%d channel:%d ap_state:%d  time:%ld \n",frame->frame_control.type,frame->frame_control.sub_type,esp32_wifi_channel,s->ap_state,(unsigned long) qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+        printf("---------------\n>IN Send Frame type:%d subtype:%d channel:%d ap_state:%d  time:%ld \n",frame->frame_control.type,frame->frame_control.sub_type,s->channel,s->ap_state,(unsigned long) getQemu_ns());
         ANSI_DEFAULT();
     }
     infoprint(frame);
@@ -426,14 +445,14 @@ void Esp32_WLAN_insert_frame(Esp32WifiState *s, struct mac80211_frame *frame)
         // running currently, let's schedule
         // one run...
         s->inject_timer_running = 1;
-        timer_mod(s->inject_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + INTER_FRAME_TIME);
+        timer_mod(s->inject_timer, getQemu_ns() + INTER_FRAME_TIME);
     }
 
 }
 
 static _Bool Esp32_WLAN_can_receive(NetClientState *ncs)
 {
-    Esp32WifiState *s = qemu_get_nic_opaque(ncs);
+    EspWifiNetState *s = qemu_get_nic_opaque(ncs);
     /*
     if (s->ap_state != Esp32_WLAN__STATE_ASSOCIATED  && s->ap_state != Esp32_WLAN__STATE_STA_ASSOCIATED) {
         // we are currently not connected
@@ -449,10 +468,88 @@ static _Bool Esp32_WLAN_can_receive(NetClientState *ncs)
     return 1;
 }
 
+static uint16_t esp_wifi_read_be16(const uint8_t *data)
+{
+    return ((uint16_t)data[0] << 8) | data[1];
+}
+
+static bool esp_wifi_valid_station_mac(const uint8_t macaddr[6]);
+
+/* Trace only DHCP summary fields; don't dump packet payloads. */
+static void esp_wifi_trace_dhcp(const char *direction, const uint8_t *packet,
+                                size_t packet_size)
+{
+    const uint8_t *ip;
+    const uint8_t *udp;
+    const uint8_t *bootp;
+    size_t ip_header_len;
+    size_t ip_total_len;
+    size_t udp_len;
+    uint16_t ethertype;
+    uint16_t src_port;
+    uint16_t dst_port;
+    unsigned message_type = 0;
+
+    if (packet_size < 14 + 20) {
+        return;
+    }
+    ethertype = esp_wifi_read_be16(packet + 12);
+    if (ethertype != 0x0800) {
+        return;
+    }
+    ip = packet + 14;
+    ip_header_len = (ip[0] & 0x0f) * 4;
+    ip_total_len = esp_wifi_read_be16(ip + 2);
+    if ((ip[0] >> 4) != 4 || ip_header_len < 20 ||
+        ip_header_len > packet_size - 14 || ip_total_len < ip_header_len ||
+        ip_total_len > packet_size - 14 || ip[9] != 17) {
+        return;
+    }
+    if (ip_total_len - ip_header_len < 8) {
+        return;
+    }
+    udp = ip + ip_header_len;
+    udp_len = esp_wifi_read_be16(udp + 4);
+    src_port = esp_wifi_read_be16(udp);
+    dst_port = esp_wifi_read_be16(udp + 2);
+    if (udp_len < 8 + 240 || udp_len > ip_total_len - ip_header_len ||
+        ((src_port != 67 && src_port != 68) ||
+         (dst_port != 67 && dst_port != 68))) {
+        return;
+    }
+    bootp = udp + 8;
+    for (size_t offset = 8 + 240; offset < udp_len;) {
+        uint8_t option = udp[offset++];
+        uint8_t option_len;
+
+        if (option == 0) {
+            continue;
+        }
+        if (option == 255 || offset >= udp_len) {
+            break;
+        }
+        option_len = udp[offset++];
+        if (option_len > udp_len - offset) {
+            break;
+        }
+        if (option == 53 && option_len == 1) {
+            message_type = udp[offset];
+            break;
+        }
+        offset += option_len;
+    }
+    WIFI_TRACE("%s DHCP type=%u xid=0x%08x chaddr=%02x:%02x:%02x:%02x:%02x:%02x yiaddr=%u.%u.%u.%u",
+               direction, message_type,
+               ((uint32_t)bootp[4] << 24) | ((uint32_t)bootp[5] << 16) |
+                   ((uint32_t)bootp[6] << 8) | bootp[7],
+               bootp[28], bootp[29], bootp[30], bootp[31], bootp[32],
+               bootp[33], bootp[16], bootp[17], bootp[18], bootp[19]);
+}
+
 static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
                                     const uint8_t *buf, size_t size)
 {
-    Esp32WifiState *s = qemu_get_nic_opaque(ncs);
+    EspWifiNetState *s = qemu_get_nic_opaque(ncs);
     struct mac80211_frame *frame;
     if (!Esp32_WLAN_can_receive(ncs)) {
         // this should not happen, but in
@@ -464,6 +561,10 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
     if (!s) {
         return -1;
     }
+    WIFI_TRACE("NIC RX len=%zu ethertype=%02x%02x channel=%d mode=%u state=%u",
+               size, size >= 14 ? buf[12] : 0, size >= 14 ? buf[13] : 0,
+               s->channel, s->mode, s->ap_state);
+    esp_wifi_trace_dhcp("NIC RX", buf, size);
     /*
      * A 802.3 packet comes from the qemu network. The
      * access points turns it into a 802.11 frame and
@@ -472,10 +573,12 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
     frame = Esp32_WLAN_create_data_packet(s, buf, size);
     if (frame) {
         if(s->mode == Esp32_Mode_Station){
-             memcpy(s->ap_macaddr,s->associated_ap_macaddr,6);
+            memcpy(s->ap_macaddr,s->associated_ap_macaddr,6);
         
             if(s->ap_state==Esp32_WLAN__STATE_STA_ASSOCIATED) {
-                frame->frame_control.flags=1;
+                /* Ethernet packets entering from the network are AP-to-STA
+                 * (FromDS), not STA-to-AP (ToDS). */
+                frame->frame_control.flags=2;
                 // if it's an arp request put the correct reply mac address in the packet 
                 if( frame->data_and_fcs[6]==8 && frame->data_and_fcs[7]==6) {
                     memcpy(frame->data_and_fcs+16,s->macaddr,6);
@@ -501,7 +604,7 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
           struct mac80211_frame *reply = NULL;
 
           //discard packages from others channels
-          if((buf[12] & 0x0F) != esp32_wifi_channel) return -1;
+          if((buf[12] & 0x0F) != s->channel) return -1;
           //discard packages originated from the same mac address
           if(!memcmp(&buf[6],s->macaddr,6)) return -1;
           //check destination
@@ -547,7 +650,7 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
             * some services, it can be added here!!
             */
           // ethernet header type
-          ethernet_frame[12] = IEEE80211_ENCAPSULATED | esp32_wifi_channel;
+          ethernet_frame[12] = IEEE80211_ENCAPSULATED | s->channel;
           ethernet_frame[13] = ((IEEE80211_TYPE_CTL << 4)|IEEE80211_TYPE_CTL_SUBTYPE_ACK); 
 
           memcpy(&ethernet_frame[0], reply->destination_address, 6);
@@ -567,14 +670,14 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
         {
 
           //discard packages from others channels
-          if((buf[12] & 0x0F) != esp32_wifi_channel) return -1;  
+          if((buf[12] & 0x0F) != s->channel) return -1;
           //discard packages originated from the same mac address
           if(!memcmp(&buf[6],s->macaddr,6)) return -1;
           //check destination
           if(memcmp(&buf[0],s->macaddr,6)) return -1;
 
-          Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
-          timer_mod_anticipate(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+          s->ops->set_ack_status(s->opaque, true);
+          timer_mod_anticipate(s->wait_ack_timer, getQemu_ns());
 
           Esp32_WLAN_init_ap_frame(s, frame); 
           memcpy(frame->destination_address, &buf[0], 6);
@@ -596,6 +699,18 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
           return size; 
         }
         Esp32_WLAN_init_ap_frame(s, frame);
+        if (s->mode == Esp32_Mode_Station &&
+            frame->frame_control.type == IEEE80211_TYPE_DATA &&
+            (s->ap_state == Esp32_WLAN__STATE_ASSOCIATED ||
+             s->ap_state == Esp32_WLAN__STATE_STA_ASSOCIATED)) {
+            /* Ethernet packets arriving from the QEMU network become a
+             * three-address FromDS frame: Addr1=station, Addr2=BSSID/AP,
+             * Addr3=original Ethernet source. */
+            memcpy(frame->destination_address, s->macaddr, 6);
+            memcpy(frame->source_address, s->ap_macaddr, 6);
+            memcpy(frame->bssid_address, buf + 6, 6);
+            frame->frame_control.flags = 0x02;
+        }
         Esp32_WLAN_insert_frame(s, frame);
     }
     return size;
@@ -610,9 +725,9 @@ static NetClientInfo net_info = {
     .cleanup = Esp32_WLAN_cleanup,
 };
 
-void Esp32_WLAN_reset_ap(Esp32WifiState *s) {
+void esp_wifi_net_reset(EspWifiNetState *s) {
     load_configured_access_points();
-    esp32_wifi_channel = 0;
+    s->channel = 0;
     s->ap_state = Esp32_WLAN__STATE_NOT_AUTHENTICATED;
     s->beacon_ap=0;
     s->mode = Esp32_Mode_Station;
@@ -621,28 +736,60 @@ void Esp32_WLAN_reset_ap(Esp32WifiState *s) {
     s->inject_timer_running = 0;
     s->inject_sequence_number = 0;
 
-    s->inject_queue = NULL;
+    if (s->inject_timer) {
+        timer_del(s->inject_timer);
+    }
+    if (s->wait_ack_timer) {
+        timer_del(s->wait_ack_timer);
+    }
+    while (s->inject_queue) {
+        mac80211_frame *frame = s->inject_queue;
+        s->inject_queue = frame->next_frame;
+        free(frame);
+    }
     s->inject_queue_size = 0;
+    WIFI_TRACE("backend reset channel=%d mode=%u state=%u",
+               s->channel, s->mode, s->ap_state);
 }
 
-void Esp32_WLAN_setup_ap(DeviceState *dev,Esp32WifiState *s) {
+void esp_wifi_net_init(EspWifiNetState *s, DeviceState *dev, NICConf *conf,
+                      const EspWifiNetOps *ops, void *opaque) {
 
-    Esp32_WLAN_reset_ap(s);
+    s->ops = ops;
+    s->opaque = opaque;
+    esp_wifi_net_reset(s);
 
-    s->beacon_timer = timer_new_ns(QEMU_CLOCK_REALTIME, Esp32_WLAN_beacon_timer, s);
-    timer_mod(s->beacon_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME)+BEACON_TIME);
+    s->beacon_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, Esp32_WLAN_beacon_timer, s);
+    timer_mod(s->beacon_timer, getQemu_ns() + BEACON_TIME);
 
     // setup the timer but only schedule
     // it when necessary...
-    s->inject_timer = timer_new_ns(QEMU_CLOCK_REALTIME, Esp32_WLAN_inject_timer, s);
+    s->inject_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, Esp32_WLAN_inject_timer, s);
 
-    s->wait_ack_timer = timer_new_ns(QEMU_CLOCK_REALTIME, Esp32_WLAN_Wait_ACk_timer, s);
+    s->wait_ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, Esp32_WLAN_Wait_ACk_timer, s);
 
-    s->nic = qemu_new_nic(&net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id, &dev->mem_reentrancy_guard, s);
+    s->nic = qemu_new_nic(&net_info, conf, object_get_typename(OBJECT(dev)), dev->id, &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->macaddr);
+    WIFI_TRACE("backend init model=%s id=%s mac=%02x:%02x:%02x:%02x:%02x:%02x",
+               object_get_typename(OBJECT(dev)), dev->id ? dev->id : "",
+               s->macaddr[0], s->macaddr[1], s->macaddr[2],
+               s->macaddr[3], s->macaddr[4], s->macaddr[5]);
 }
 
-static void send_single_frame(Esp32WifiState *s, struct mac80211_frame *frame, struct mac80211_frame *reply) {
+void esp_wifi_net_cleanup(EspWifiNetState *s)
+{
+    esp_wifi_net_reset(s);
+    timer_free(s->beacon_timer);
+    timer_free(s->inject_timer);
+    timer_free(s->wait_ack_timer);
+    s->beacon_timer = NULL;
+    s->inject_timer = NULL;
+    s->wait_ack_timer = NULL;
+    qemu_del_nic(s->nic);
+    s->nic = NULL;
+}
+
+static void send_single_frame(EspWifiNetState *s, struct mac80211_frame *frame, struct mac80211_frame *reply) {
     reply->sequence_control.sequence_number = s->inject_sequence_number++ +0x730;
     reply->signal_strength=-10;
 
@@ -660,20 +807,63 @@ static void send_single_frame(Esp32WifiState *s, struct mac80211_frame *frame, s
     Esp32_WLAN_insert_frame(s, reply);
 }
 
-void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
+static bool esp_wifi_valid_station_mac(const uint8_t macaddr[6])
+{
+    static const uint8_t zero_mac[6] = { 0 };
+
+    /* Station source addresses must be individual, non-zero MAC addresses. */
+    return !(macaddr[0] & 1) && memcmp(macaddr, zero_mac, sizeof(zero_mac));
+}
+
+static void esp_wifi_net_sync_station_mac(EspWifiNetState *s,
+                                          const uint8_t macaddr[6])
+{
+    if (s->mode != Esp32_Mode_Station ||
+        !esp_wifi_valid_station_mac(macaddr) ||
+        !memcmp(s->macaddr, macaddr, sizeof(s->macaddr))) {
+        return;
+    }
+
+    WIFI_TRACE("learn station MAC old=%02x:%02x:%02x:%02x:%02x:%02x new=%02x:%02x:%02x:%02x:%02x:%02x",
+               s->macaddr[0], s->macaddr[1], s->macaddr[2],
+               s->macaddr[3], s->macaddr[4], s->macaddr[5],
+               macaddr[0], macaddr[1], macaddr[2],
+               macaddr[3], macaddr[4], macaddr[5]);
+
+    memcpy(s->macaddr, macaddr, sizeof(s->macaddr));
+    if (s->nic && s->nic->conf) {
+        memcpy(s->nic->conf->macaddr.a, macaddr, sizeof(s->macaddr));
+        qemu_format_nic_info_str(qemu_get_queue(s->nic), s->macaddr);
+    }
+}
+
+void esp_wifi_net_set_station_mac(EspWifiNetState *s,
+                                  const uint8_t macaddr[6])
+{
+    esp_wifi_net_sync_station_mac(s, macaddr);
+}
+
+void esp_wifi_net_handle_frame(EspWifiNetState *s, struct mac80211_frame *frame)
 {
     struct mac80211_frame *reply = NULL;
-    static access_point_info dummy_ap={0};
-    static char ssid[64];
+    access_point_info *dummy_ap = &s->softap_info;
+    char *ssid = s->softap_ssid;
     unsigned long ethernet_frame_size;
     unsigned char ethernet_frame[1518];
+
+    WIFI_TRACE("guest TX type=%u subtype=%u len=%u channel=%d mode=%u state=%u",
+               frame->frame_control.type, frame->frame_control.sub_type,
+               frame->frame_length, s->channel, s->mode, s->ap_state);
+
+    /* The frame's source address is the MAC the guest driver actually uses. */
+    esp_wifi_net_sync_station_mac(s, frame->source_address);
 
     
     if(DEBUG){ 
         if((ENABLE_BEACON)||!((frame->frame_control.type == IEEE80211_TYPE_MGT)&&(frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_BEACON))){
             ANSI_FG_HCOLOR(RED);
             printf("-------------------------\n<OUT Handle Frame type:%d subtype:%d channel:%d ap_state:%d time:%ld \n",frame->frame_control.type,
-                         frame->frame_control.sub_type,esp32_wifi_channel,s->ap_state,(unsigned long)  qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+                         frame->frame_control.sub_type,s->channel,s->ap_state,(unsigned long)  getQemu_ns());
             ANSI_DEFAULT();
         }
     }
@@ -684,27 +874,27 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
 
     if(s->mode == Esp32_Mode_Station){
         for(int i=0;i<nb_aps;i++)
-            if(access_points[i].channel==esp32_wifi_channel){
+            if(access_points[i].channel==s->channel){
                 ap_info=&access_points[i];
                 break;
         }
     }
 
-    Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
+    s->ops->set_ack_status(s->opaque, true);
     if(frame->frame_control.type == IEEE80211_TYPE_MGT) {        
         switch(frame->frame_control.sub_type) {
             case IEEE80211_TYPE_MGT_SUBTYPE_BEACON:
                 if(s->ap_state==Esp32_WLAN__STATE_NOT_AUTHENTICATED || s->ap_state==Esp32_WLAN__STATE_AUTHENTICATED) {
                     strncpy(ssid,(char *)frame->data_and_fcs+14,frame->data_and_fcs[13]);
                     if(DEBUG) printf("beacon from %s\n",ssid);
-                    dummy_ap.ssid=ssid;
-                    dummy_ap.channel = esp32_wifi_channel;
-                    dummy_ap.sigstrength= -23;
-                    memcpy(dummy_ap.mac_address,s->ap_macaddr,6) ;
+                    dummy_ap->ssid=ssid;
+                    dummy_ap->channel = s->channel;
+                    dummy_ap->sigstrength= -23;
+                    memcpy(dummy_ap->mac_address,s->ap_macaddr,6) ;
                     memcpy(s->softap_macaddr,frame->bssid_address,6);
                     s->mode = Esp32_Mode_SoftAP;
                     s->ap_state=Esp32_WLAN__STATE_STA_NOT_AUTHENTICATED;
-                    send_single_frame(s,frame,Esp32_WLAN_create_probe_request(&dummy_ap));
+                    send_single_frame(s,frame,Esp32_WLAN_create_probe_request(dummy_ap));
                 }
                 break;
             case IEEE80211_TYPE_MGT_SUBTYPE_ACTION:    
@@ -719,7 +909,7 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
                 * some services, it can be added here!!
                 */
                 // ethernet header type
-                ethernet_frame[12] = ((frame->frame_control.flags & 0x40) ? IEEE80211_ENCAPSULATED_PROTECTED : IEEE80211_ENCAPSULATED)| esp32_wifi_channel;
+                ethernet_frame[12] = ((frame->frame_control.flags & 0x40) ? IEEE80211_ENCAPSULATED_PROTECTED : IEEE80211_ENCAPSULATED)| s->channel;
                 ethernet_frame[13] = ((IEEE80211_TYPE_MGT << 4)|IEEE80211_TYPE_MGT_SUBTYPE_ACTION); 
 
                 memcpy(&ethernet_frame[0], frame->destination_address, 6);
@@ -741,16 +931,16 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
                  
                 //if destination is not broadcast wait for ack 
                 if(memcmp(&ethernet_frame[0],BROADCAST,6)){ 
-                   Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
-                   timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + WAIT_ACK_TIMEOUT);
+                   s->ops->set_ack_status(s->opaque, false);
+                   timer_mod(s->wait_ack_timer, getQemu_ns() + WAIT_ACK_TIMEOUT);
                    return;
                 }
                 break;
             case IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP:
-                ap_info=&dummy_ap;
+                ap_info=dummy_ap;
                 strncpy(ssid,(char *)frame->data_and_fcs+14,frame->data_and_fcs[13]);
                 if(DEBUG) printf("probe resp from %s\n",ssid);
-                dummy_ap.ssid=ssid;
+                dummy_ap->ssid=ssid;
                 s->ap_state=Esp32_WLAN__STATE_STA_NOT_AUTHENTICATED;
                 send_single_frame(s,frame,Esp32_WLAN_create_deauthentication());
                 send_single_frame(s,frame,Esp32_WLAN_create_authentication_request());
@@ -781,7 +971,7 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
             case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
                 DEBUG_PRINT_AP(("Received authentication!\n"));
                 if(frame->data_and_fcs[2]==2) { // response
-                    send_single_frame(s,frame,Esp32_WLAN_create_association_request(&dummy_ap));
+                    send_single_frame(s,frame,Esp32_WLAN_create_association_request(dummy_ap));
                 }
                 break;
         }
@@ -790,23 +980,36 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
             switch(frame->frame_control.sub_type) {
                 case IEEE80211_TYPE_MGT_SUBTYPE_PROBE_REQ:
                     DEBUG_PRINT_AP(("Received probe request!\n"));
-                    reply = Esp32_WLAN_create_probe_response(ap_info);
+                    WIFI_TRACE("probe request matched AP ssid=%s channel=%d",
+                               ap_info->ssid, ap_info->channel);
+                    reply = Esp32_WLAN_create_probe_response(ap_info,
+                                                             getQemu_ns() / 1000);
                     break;
                 case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
                     DEBUG_PRINT_AP(("Received authentication req!\n"));
+                    WIFI_TRACE("authentication request sequence=%u state=%u AP=%s",
+                               frame->data_and_fcs[2], s->ap_state,
+                               ap_info->ssid);
                     if(frame->data_and_fcs[2]==1) { // request
                         reply = Esp32_WLAN_create_authentication_response(ap_info);
                         if (s->ap_state == Esp32_WLAN__STATE_NOT_AUTHENTICATED) {
                             s->ap_state = Esp32_WLAN__STATE_AUTHENTICATED;
+                            WIFI_TRACE("state transition: AUTHENTICATED");
                         }
                     } 
                 break;
                 case IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_REQ:
                     DEBUG_PRINT_AP(("Received association request!\n"));
+                    WIFI_TRACE("association request state=%u AP=%s",
+                               s->ap_state, ap_info->ssid);
                     reply = Esp32_WLAN_create_association_response(ap_info);
                     if (s->ap_state == Esp32_WLAN__STATE_AUTHENTICATED) {
                         s->ap_state = Esp32_WLAN__STATE_ASSOCIATED;
                         memcpy(s->associated_ap_macaddr,s->ap_macaddr,6);
+                        WIFI_TRACE("state transition: ASSOCIATED AP=%02x:%02x:%02x:%02x:%02x:%02x",
+                                   s->ap_macaddr[0], s->ap_macaddr[1],
+                                   s->ap_macaddr[2], s->ap_macaddr[3],
+                                   s->ap_macaddr[4], s->ap_macaddr[5]);
                     }
                     break;
             }
@@ -820,6 +1023,8 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
     }
     if ((frame->frame_control.type == IEEE80211_TYPE_DATA) &&
         (frame->frame_control.sub_type == IEEE80211_TYPE_DATA_SUBTYPE_DATA)) {
+        WIFI_TRACE("guest data TX len=%u channel=%d mode=%u state=%u",
+                   frame->frame_length, s->channel, s->mode, s->ap_state);
         if(s->ap_state == Esp32_WLAN__STATE_STA_DHCP) {
             dhcp_request_t *req=(dhcp_request_t *)&frame->data_and_fcs[8];
             // check for a dhcp offer
@@ -833,6 +1038,9 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
                 //memcpy(s->associated_ap_macaddr,s->ap_macaddr,sizeof(s->ap_macaddr));
                 memcpy(s->associated_ap_macaddr,s->macaddr,sizeof(s->macaddr));
                 s->ap_state=Esp32_WLAN__STATE_STA_ASSOCIATED; 
+                WIFI_TRACE("state transition: STA_ASSOCIATED DHCP address=%u.%u.%u.%u",
+                           req->dhcp.yiaddr[0], req->dhcp.yiaddr[1],
+                           req->dhcp.yiaddr[2], req->dhcp.yiaddr[3]);
                 if(DEBUG) printf("Dhcp received addr %d.%d.%d.%d\n",req->dhcp.yiaddr[0],req->dhcp.yiaddr[1],req->dhcp.yiaddr[2],req->dhcp.yiaddr[3]);
             }
         } else if (s->ap_state == Esp32_WLAN__STATE_ASSOCIATED || s->ap_state == Esp32_WLAN__STATE_STA_ASSOCIATED) {
@@ -849,16 +1057,21 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
             ethernet_frame[12] = frame->data_and_fcs[6];
             ethernet_frame[13] = frame->data_and_fcs[7];
 
-            // the new originator of the packet is
-            // the access point
-            if(s->ap_state == Esp32_WLAN__STATE_ASSOCIATED)
-                memcpy(&ethernet_frame[6], s->ap_macaddr, 6);
-            else
+            /* Station-mode guest TX is ToDS: Ethernet source is the station,
+             * and the original Ethernet destination is Addr3. */
+            if (s->mode == Esp32_Mode_Station) {
                 memcpy(&ethernet_frame[6], s->macaddr, 6);
+            } else if (s->ap_state == Esp32_WLAN__STATE_ASSOCIATED) {
+                memcpy(&ethernet_frame[6], s->ap_macaddr, 6);
+            } else {
+                memcpy(&ethernet_frame[6], s->macaddr, 6);
+            }
 
             if (ethernet_frame[12] == 0x08 && ethernet_frame[13] == 0x06) {
                 // for arp request, we use a broadcast
                 memset(&ethernet_frame[0], 0xff, 6);
+            } else if (s->mode == Esp32_Mode_Station) {
+                memcpy(&ethernet_frame[0], frame->bssid_address, 6);
             } else {
                 // otherwise we forward the packet to
                 // where it really belongs
@@ -879,8 +1092,13 @@ void Esp32_WLAN_handle_frame(Esp32WifiState *s, struct mac80211_frame *frame)
             /*
             * Send 802.3 frame
             */
+            esp_wifi_trace_dhcp("guest TX NIC", ethernet_frame,
+                                ethernet_frame_size);
             qemu_send_packet(qemu_get_queue(s->nic), ethernet_frame, ethernet_frame_size);
+            WIFI_TRACE("forward guest data to NIC len=%lu ethertype=%02x%02x",
+                       ethernet_frame_size, ethernet_frame[12],
+                       ethernet_frame[13]);
         }
     }
-    Esp32_WLAN_frame_delivered(s);
+    s->ops->tx_complete(s->opaque);
 }

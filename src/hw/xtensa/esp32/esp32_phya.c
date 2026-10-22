@@ -9,8 +9,6 @@
 
 #define DEBUG 0
 
-static uint32_t *g_mem;
-
 static uint64_t esp32_phya_read(void *opaque, hwaddr addr, unsigned int size)
 {
     uint32_t r = 0;
@@ -21,11 +19,10 @@ static uint64_t esp32_phya_read(void *opaque, hwaddr addr, unsigned int size)
     return r;
 }
 
-void Esp32_WLAN_Set_Packet_Status(const uint32_t state){
-    if(g_mem){
-      g_mem[0x270/4] = state; //ESP32
-      g_mem[0x320/4] = state; //ESP32C3
-    }
+void esp32_phya_set_packet_status(Esp32PhyaState *s, uint32_t state)
+{
+    s->mem[0x270/4] = state; //ESP32
+    s->mem[0x320/4] = state; //ESP32C3
 }
 
 static void esp32_phya_write(void *opaque, hwaddr addr, uint64_t value,
@@ -52,7 +49,6 @@ static void esp32_phya_init(Object *obj)
                           TYPE_ESP32_PHYA, 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
     memset(s->mem,0,sizeof(s->mem));
-    g_mem = s->mem;
 }
 
 

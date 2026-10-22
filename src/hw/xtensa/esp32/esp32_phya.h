@@ -16,4 +16,4 @@ typedef struct Esp32PhyaState {
 #define ESP32_PHYA_NACK 0x00002300
 #define ESP32_PHYA_ACK  0x0
 
-void Esp32_WLAN_Set_Packet_Status(const uint32_t state);
+void esp32_phya_set_packet_status(Esp32PhyaState *s, uint32_t state);

@@ -13,6 +13,17 @@ struct Esp8266Frc1State {
     qemu_irq irq;
     QEMUTimer timer;
 
+    /* FRC2: 32-bit up-counter with an equality alarm. The NONOS SDK's
+     * software timers (os_timer / ets_timer_arm_new) are driven by the FRC2
+     * alarm interrupt, which is external interrupt 10 (edge). */
+    qemu_irq irq2;
+    QEMUTimer frc2_timer;
+    uint32_t frc2_offset;
+    uint32_t frc2_ctrl;
+    uint32_t frc2_alarm;
+    bool frc2_alarm_armed;
+    bool frc2_int_pending;
+
     uint32_t apb_freq;
     uint32_t load;
     uint32_t count_base;

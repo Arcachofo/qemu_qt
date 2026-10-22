@@ -23,6 +23,11 @@
 
 #define CLOCK_DEBUG      0
 #define CLOCK_WARNING    0
+#define SYSCON_TRACE     0
+
+#define ESP32C3_SYSCON_WIFI_CLK_EN 0x014
+#define ESP32C3_SYSCON_WIFI_RST_EN 0x018
+#define ESP32C3_SYSCON_WIFI_CLK_EN_RESET 0xfffce030
 
 static uint32_t esp32c3_read_cpu_intr(ESP32C3ClockState *s, uint32_t index)
 {
@@ -100,9 +105,71 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
     }
 }
 
+static uint64_t esp32c3_syscon_read(void *opaque, hwaddr addr,
+                                   unsigned int size)
+{
+    ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
+
+    if (size != 4 || (addr & 3)) {
+        return 0;
+    }
+
+    switch (addr) {
+    case ESP32C3_SYSCON_WIFI_CLK_EN:
+#if SYSCON_TRACE
+        qemu_log("esp32c3-syscon: WIFI_CLK_EN -> 0x%08x\n",
+                 s->wifi_clk_en);
+#endif
+        return s->wifi_clk_en;
+    case ESP32C3_SYSCON_WIFI_RST_EN:
+#if SYSCON_TRACE
+        qemu_log("esp32c3-syscon: WIFI_RST_EN -> 0x%08x\n",
+                 s->wifi_rst_en);
+#endif
+        return s->wifi_rst_en;
+    default:
+        return 0;
+    }
+}
+
+static void esp32c3_syscon_write(void *opaque, hwaddr addr, uint64_t value,
+                                 unsigned int size)
+{
+    ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
+
+    if (size != 4 || (addr & 3)) {
+        return;
+    }
+
+    switch (addr) {
+    case ESP32C3_SYSCON_WIFI_CLK_EN:
+        s->wifi_clk_en = value;
+#if SYSCON_TRACE
+        qemu_log("esp32c3-syscon: WIFI_CLK_EN <- 0x%08x\n",
+                 s->wifi_clk_en);
+#endif
+        break;
+    case ESP32C3_SYSCON_WIFI_RST_EN:
+        s->wifi_rst_en = value;
+#if SYSCON_TRACE
+        qemu_log("esp32c3-syscon: WIFI_RST_EN <- 0x%08x\n",
+                 s->wifi_rst_en);
+#endif
+        break;
+    default:
+        break;
+    }
+}
+
 static const MemoryRegionOps esp32c3_clock_ops = {
     .read =  esp32c3_clock_read,
     .write = esp32c3_clock_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static const MemoryRegionOps esp32c3_syscon_ops = {
+    .read = esp32c3_syscon_read,
+    .write = esp32c3_syscon_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
@@ -118,6 +185,10 @@ static void esp32c3_clock_reset(DeviceState *dev)
     /* Divider for PLL clock and APB  frequency */
     s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
                     (ESP32C3_FREQ_SEL_PLL_480 << R_SYSTEM_CPU_PER_CONF_PLL_FREQ_SEL_SHIFT);
+
+    /* ESP-IDF 5.5 C3 SYSCON reset values. */
+    s->wifi_clk_en = ESP32C3_SYSCON_WIFI_CLK_EN_RESET;
+    s->wifi_rst_en = 0;
 
     /* Initialize the IRQs */
     s->levels = 0;
@@ -140,6 +211,11 @@ static void esp32c3_clock_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &esp32c3_clock_ops, s,
                           TYPE_ESP32C3_CLOCK, A_SYSTEM_COMB_PVT_ERR_HVT_SITE3 + sizeof(uint32_t));
     sysbus_init_mmio(sbd, &s->iomem);
+
+    /* The Wi-Fi clock/reset registers occupy the first 0x20 bytes of SYSCON. */
+    memory_region_init_io(&s->syscon_iomem, obj, &esp32c3_syscon_ops, s,
+                          "esp32c3-syscon-wifi-clock", 0x020);
+    sysbus_init_mmio(sbd, &s->syscon_iomem);
 
     /* Initialize the output IRQ lines used to manually trigger interrupts */
     for (uint64_t i = 0; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {

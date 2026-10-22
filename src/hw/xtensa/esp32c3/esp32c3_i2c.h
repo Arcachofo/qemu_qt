@@ -25,7 +25,7 @@
 #define ESP32C3_I2C(obj) OBJECT_CHECK(ESP32C3I2CState, (obj), TYPE_ESP32C3_I2C)
 
 
-#define ESP32C3_I2C_MEM_SIZE 0x100
+#define ESP32C3_I2C_MEM_SIZE 0x200
 #define ESP32C3_I2C_FIFO_LENGTH 32
 #define ESP32C3_I2C_CMD_COUNT 8
 
@@ -65,6 +65,9 @@ typedef struct ESP32C3I2CState {
     uint32_t sda_sample_reg;
     uint32_t high_period_reg;
     uint32_t low_period_reg;
+    uint32_t clk_conf_reg;
+    uint32_t clock_hz;
+    bool has_clk_conf;
     uint32_t start_hold_reg;
     uint32_t rstart_setup_reg;
     uint32_t stop_hold_reg;
@@ -123,6 +126,13 @@ REG32(ESP32C3_I2C_START_HOLD, 0x40);
 REG32(ESP32C3_I2C_RSTART_SETUP, 0x44);
 REG32(ESP32C3_I2C_STOP_HOLD, 0x48);
 REG32(ESP32C3_I2C_STOP_SETUP, 0x4c);
+
+REG32(ESP32C3_I2C_CLK_CONF, 0x54);
+    FIELD(ESP32C3_I2C_CLK_CONF, SCLK_DIV_NUM, 0, 8);
+    FIELD(ESP32C3_I2C_CLK_CONF, SCLK_DIV_A, 8, 6);
+    FIELD(ESP32C3_I2C_CLK_CONF, SCLK_DIV_B, 14, 6);
+    FIELD(ESP32C3_I2C_CLK_CONF, SCLK_SEL, 20, 1);
+    FIELD(ESP32C3_I2C_CLK_CONF, SCLK_ACTIVE, 21, 1);
 
 REG32(ESP32C3_I2C_CMD, 0x58);
     FIELD(ESP32C3_I2C_CMD, BYTE_NUM, 0, 8);

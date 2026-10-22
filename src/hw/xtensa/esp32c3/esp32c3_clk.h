@@ -44,6 +44,7 @@
 typedef struct ESP32C3ClockState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
+    MemoryRegion syscon_iomem;
 
     /* Registers for clocks configuration and frequency dividers */
     uint32_t cpuperconf;
@@ -57,6 +58,8 @@ typedef struct ESP32C3ClockState {
     uint32_t levels;
 
     uint32_t sys_ext_dev_enc_dec_ctrl;
+    uint32_t wifi_clk_en;
+    uint32_t wifi_rst_en;
 } ESP32C3ClockState;
 
 typedef struct ESP32C3ClockClass {
@@ -64,4 +67,3 @@ typedef struct ESP32C3ClockClass {
     /* Virtual methods */
     uint32_t (*get_ext_dev_enc_dec_ctrl)(ESP32C3ClockState *s);
 } ESP32C3ClockClass;
-

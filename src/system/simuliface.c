@@ -38,6 +38,20 @@
 // -------- ARENA ---------------------------------
 
 volatile qemuArena_t* m_arena = NULL;
+static SimulideInterruptHandler m_simulideInterruptHandler = NULL;
+
+void setSimulideInterruptHandler( SimulideInterruptHandler handler )
+{
+    m_simulideInterruptHandler = handler;
+}
+
+bool dispatchSimulideInterrupt( void )
+{
+    if( !m_simulideInterruptHandler ) return false;
+
+    m_simulideInterruptHandler();
+    return true;
+}
 
 // ------------------------------------------------
 // -------- SPIN TIMEOUT --------------------------
@@ -118,35 +132,15 @@ static uint64_t wallclock_ns( void )
 uint64_t readReg( uint64_t addr )
 {
     //printf("Qemu: readReg\n"); fflush( stdout );
-#ifdef ESP32_SPI_DEBUG
-    uint64_t spi_addr = addr & 0x000FFFFF;
-    bool spi_trace = spi_addr == 0x00064080 || spi_addr == 0x00065080;
-    if( spi_trace )
-    {
-        printf("QEMU SPI readReg: begin addr=0x%05llx time=%llu ps simuTime=%llu simuAction=%llu qemuAction=%llu\n",
-               (unsigned long long)spi_addr,
-               (unsigned long long)icount_get_ps(),
-               (unsigned long long)m_arena->simuTime,
-               (unsigned long long)m_arena->simuAction,
-               (unsigned long long)m_arena->qemuAction);
-        fflush( stdout );
-    }
-#endif
+
     waitForSynch();
     m_arena->regAddr    = addr;
     //m_arena->regData    = 0;
     m_arena->qemuAction = 0;
     m_arena->simuAction = SIM_READ;
     m_arena->simuTime = icount_get_ps();
-#ifdef ESP32_SPI_DEBUG
-    if( spi_trace )
-    {
-        printf("QEMU SPI readReg: request addr=0x%05llx time=%llu ps\n",
-               (unsigned long long)spi_addr,
-               (unsigned long long)m_arena->simuTime);
-        fflush( stdout );
-    }
-#endif
+    //if( m_arena->simuTime == 0 ) printf("Qemu: readReg 0\n"); fflush( stdout );
+
 
     simuSpinBegin();
     while( !m_arena->qemuAction )  // Wait for SimulIDE to execute Read
@@ -156,17 +150,6 @@ uint64_t readReg( uint64_t addr )
         printf("Qemu: readReg m_arena->qemuAction != SIM_READ\n"); fflush( stdout );
         return 0;
     }
-
-#ifdef ESP32_SPI_DEBUG
-    if( spi_trace )
-    {
-        printf("QEMU SPI readReg: response addr=0x%05llx data=0x%02llx time=%llu ps\n",
-               (unsigned long long)spi_addr,
-               (unsigned long long)m_arena->regData,
-               (unsigned long long)m_arena->simuTime);
-        fflush( stdout );
-    }
-#endif
 
     if( m_arena->irqNumber ) setInterrupt();
 
@@ -182,11 +165,12 @@ void writeReg( uint64_t addr, uint64_t value )
     m_arena->regData    = value;
     m_arena->simuAction = SIM_WRITE;
     m_arena->simuTime = icount_get_ps();
+    //if( m_arena->simuTime == 0 ) printf("Qemu: writeReg 0\n"); fflush( stdout );
 }
 
 void updtCpuFreqHz( uint32_t clock_Hz )
 {
-    uint64_t qemuTime = icount_get_ns();
+    //uint64_t qemuTime = icount_get_ns();
 
     double clock_MHz = (double)clock_Hz/1000000;
     double ps_instr = 1000000/clock_MHz;

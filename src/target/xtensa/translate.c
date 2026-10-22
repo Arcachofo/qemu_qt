@@ -1134,6 +1134,8 @@ static void xtensa_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     tcg_gen_insn_start(dcbase->pc_next);
 }
 
+bool esp_trace_fn_pc(uint32_t pc);
+
 static void xtensa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -1148,6 +1150,16 @@ static void xtensa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         dc->base.pc_next = dc->pc + 1;
         dc->base.is_jmp = DISAS_NORETURN;
         return;
+    }
+
+    if (esp_trace_fn_pc(dc->pc)) {
+        /* Debug: entry of SDK scan/connect functions. */
+        gen_helper_trace_fn(tcg_env, tcg_constant_i32(dc->pc));
+    }
+
+    if (dc->pc >= 0x40102ddc && dc->pc < 0x40103000) {
+        /* Debug: trace wDev_ProcessFiq (WDEV interrupt handler). */
+        gen_helper_trace_fiq_pc(tcg_env, tcg_constant_i32(dc->pc));
     }
 
     if (dc->icount) {
@@ -2071,6 +2083,10 @@ static void translate_rsr_ccount(DisasContext *dc, const OpcodeArg arg[],
 #ifndef CONFIG_USER_ONLY
     translator_io_start(&dc->base);
     gen_helper_update_ccount(tcg_env);
+    if (par[0] == INTSET && dc->pc == 0x400004b9) {
+        /* ROM XTOS level-1 dispatcher entry (_xtos_l1int_handler). */
+        gen_helper_trace_l1_entry(tcg_env, tcg_constant_i32(dc->pc));
+    }
     tcg_gen_mov_i32(arg[0].out, cpu_SR[par[0]]);
 #endif
 }
@@ -2415,6 +2431,10 @@ static void translate_wsr(DisasContext *dc, const OpcodeArg arg[],
                           const uint32_t par[])
 {
     if (sr_name[par[0]]) {
+        if (par[0] == INTENABLE) {
+            gen_helper_trace_intenable(tcg_env,
+                                       tcg_constant_i32(dc->pc), arg[0].in);
+        }
         tcg_gen_mov_i32(cpu_SR[par[0]], arg[0].in);
     }
 }
@@ -2615,6 +2635,10 @@ static void translate_xsr(DisasContext *dc, const OpcodeArg arg[],
     if (sr_name[par[0]]) {
         TCGv_i32 tmp = tcg_temp_new_i32();
 
+        if (par[0] == INTENABLE) {
+            gen_helper_trace_intenable(tcg_env,
+                                       tcg_constant_i32(dc->pc), arg[0].in);
+        }
         tcg_gen_mov_i32(tmp, arg[0].in);
         tcg_gen_mov_i32(arg[0].out, cpu_SR[par[0]]);
         tcg_gen_mov_i32(cpu_SR[par[0]], tmp);

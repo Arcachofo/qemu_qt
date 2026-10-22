@@ -90,6 +90,8 @@ static const struct MemmapEntry {
 
 void setInterrupt(void)
 {
+    if( dispatchSimulideInterrupt() ) return;
+
     uint8_t irqNumber = m_arena->irqNumber;
     uint64_t irqLevel = m_arena->irqLevel;
 
@@ -246,7 +248,11 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
         xtensa_runstall(&s->cpu[n].env, stall);
 }
 
-uint32_t esp32_soc_get_apb_freq(void) { return esp32SOC->apb_clk_freq; }
+uint32_t esp32_soc_get_apb_freq(void)
+{
+    /* ESP8266 and ESP32-S3 reuse this UART model without an ESP32 SoC. */
+    return esp32SOC ? esp32SOC->apb_clk_freq : 80000000;
+}
 uint32_t esp32_soc_get_cpu_freq(void) { return esp32SOC->cpu_clk_freq; }
 
 static void esp32_clk_update( void* opaque, int n, int level )
@@ -320,6 +326,13 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     MachineState *ms = MACHINE(qdev_get_machine());
 
     esp32SOC = s;
+
+    if( s->wifi_dev ) {
+        /* Link only after the SoC has a canonical path in the QOM tree. */
+        object_property_set_link(OBJECT(&s->ana), "wifi", OBJECT(&s->wifi),
+                                 &error_fatal);
+        assert(s->ana.wifi == &s->wifi);
+    }
 
     const struct MemmapEntry *memmap = esp32_memmap;
     MemoryRegion *sys_mem = get_system_memory();
@@ -742,8 +755,8 @@ static void esp32_machine_init_spi_flash( Esp32SocState *ss, BlockBackend* blk )
     const char* flash_chip_model = NULL;
     switch (image_size) {
         case  2 * 1024 * 1024: flash_chip_model = "w25x16"; break;
-        case  4 * 1024 * 1024: flash_chip_model = "gd25q32"; break;
-        case  8 * 1024 * 1024: flash_chip_model = "gd25q64"; break;
+        case  4 * 1024 * 1024: flash_chip_model = "w25q32"; break;
+        case  8 * 1024 * 1024: flash_chip_model = "w25q64"; break;
         case 16 * 1024 * 1024: flash_chip_model = "is25lp128"; break;
         default: error_report("Error: only 2, 4, 8, 16 MB flash images are supported"); return;
     }
@@ -839,9 +852,11 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
             device_cold_reset( DEVICE(&ss->efuse) );
             char * mptr = (char *)&ss->efuse.efuse_rd.blk0[1];
             for( int j=0; j<6 ; j++ ){
-                ss->wifi.macaddr[j]=mptr[5-j];
+                ss->wifi.net.macaddr[j]=mptr[5-j];
             }
             qdev_set_nic_properties(DEVICE(&ss->wifi), nd);
+            object_property_set_link(OBJECT(&ss->wifi), "phya",
+                                     OBJECT(&ss->phya), &error_fatal);
             sbd = SYS_BUS_DEVICE(DEVICE(&ss->wifi));
             sysbus_realize_and_unref(sbd, &error_fatal);
             esp32_soc_add_periph_device( sys_mem, &ss->wifi, DR_REG_WIFI_BASE);

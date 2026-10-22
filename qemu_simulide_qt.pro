@@ -27,3 +27,4 @@ SUBDIRS += \
     app-riscv32 \
     libs/qemu-riscv64-softmmu \
     app-riscv64
+

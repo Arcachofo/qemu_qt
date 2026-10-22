@@ -53,8 +53,11 @@
 #include "hw/xtensa/esp32c3/esp32c3_jtag.h"
 #include "hw/xtensa/esp32c3/esp32c3_gdma.h"
 #include "hw/xtensa/esp32c3/esp32c3_i2c.h"
+#include "hw/xtensa/esp32c3/esp32c3_ana.h"
+#include "hw/xtensa/esp32c3/esp32c3_wifi.h"
 
 #define ESP32C3_IO_WARNING          0
+#define ESP32C3_WIFI_DIAGNOSTICS    0
 
 #define ESP32C3_RESET_ADDRESS       0x40000000
 #define ESP32C3_RESET_GPIO_NAME     "esp32c3.machine.reset_gpio"
@@ -73,6 +76,15 @@ struct Esp32C3MachineState {
     qemu_irq cpu_reset;
 
     DeviceState *eth; /* Ethernet controller */
+    Esp32C3AnaState ana;
+    Esp32C3WifiState wifi;
+    DeviceState *wifi_dev;
+    qemu_irq mac_irq[2];
+    bool eth_mac_irq_level;
+    bool wifi_mac_irq_level;
+    uint32_t fe_registers[0x1000 / sizeof(uint32_t)];
+    uint32_t fe2_registers[0x1000 / sizeof(uint32_t)];
+    uint32_t bb_registers[0x1000 / sizeof(uint32_t)];
     ESP32C3IntMatrixState intmatrix;
     ESP32C3UARTState uart[ESP32C3_UART_COUNT];
     ESP32C3GPIOState gpio;
@@ -100,6 +112,14 @@ struct Esp32C3MachineState {
 #define A_SYSCON_ORIGIN_REG     0x3F8
 /* Temporary macro for generating a random value from register SYSCON_RND_DATA_REG */
 #define A_SYSCON_RND_DATA_REG   0x0B0
+#define ESP32C3_FE_IQ_EST_CTRL   0x144
+#define ESP32C3_FE_IQ_EST_STATUS 0x174
+#define ESP32C3_FE_IQ_EST_START  BIT(0)
+#define ESP32C3_FE_IQ_EST_DONE   BIT(16)
+
+/* LEDC is bridged through the generic ESP32-C3 I/O window. */
+#define ESP32C3_LEDC_OFFSET      (DR_REG_LEDC_BASE - ESP32C3_IO_START_ADDR)
+#define ESP32C3_LEDC_SIZE        0x100
 
 /* Temporary macro to mark the CPU as in non-debugging mode */
 #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
@@ -173,18 +193,105 @@ static bool addr_in_range(hwaddr addr, hwaddr start, hwaddr end)
     return addr >= start && addr < end;
 }
 
+#define ESP32C3_PHY_TRACE_START DR_REG_FE2_BASE
+#define ESP32C3_PHY_TRACE_END   (DR_REG_BB_BASE + 0x1000)
+#define ESP32C3_PHY_TRACE_SLOTS \
+    ((ESP32C3_PHY_TRACE_END - ESP32C3_PHY_TRACE_START) / sizeof(uint32_t))
+
+#if ESP32C3_WIFI_DIAGNOSTICS
+static uint32_t esp32c3_phy_mmio_counts[ESP32C3_PHY_TRACE_SLOTS];
+#endif
+
+static void esp32c3_trace_phy_mmio(hwaddr phys_addr, bool is_write,
+                                    unsigned int size, uint64_t value)
+{
+#if ESP32C3_WIFI_DIAGNOSTICS
+    bool is_fe2 = addr_in_range(phys_addr, DR_REG_FE2_BASE,
+                                DR_REG_FE2_BASE + 0x1000);
+    bool is_fe = addr_in_range(phys_addr, DR_REG_FE_BASE,
+                               DR_REG_FE_BASE + 0x1000);
+    bool is_bb = addr_in_range(phys_addr, DR_REG_BB_BASE,
+                               DR_REG_BB_BASE + 0x1000);
+    size_t slot;
+    uint32_t count;
+
+    if (!is_fe2 && !is_fe && !is_bb) {
+        return;
+    }
+
+    slot = (phys_addr - ESP32C3_PHY_TRACE_START) / sizeof(uint32_t);
+    count = __atomic_add_fetch(&esp32c3_phy_mmio_counts[slot], 1,
+                               __ATOMIC_RELAXED);
+    if (count <= 4 || (count & (count - 1)) == 0) {
+        fprintf(stderr,
+                "esp32c3-phy-mmio: %s addr=0x%08" PRIx64
+                " size=%u value=0x%08" PRIx64 " count=%u\n",
+                is_write ? "write" : "read", (uint64_t)phys_addr,
+                size, value, count);
+        fflush(stderr);
+    }
+#else
+    (void)phys_addr;
+    (void)is_write;
+    (void)size;
+    (void)value;
+#endif
+}
+
 static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    Esp32C3MachineState *ms = opaque;
+    hwaddr phys_addr = ESP32C3_IO_START_ADDR + addr;
+    uint32_t *registers = NULL;
+
+    if (addr >= ESP32C3_LEDC_OFFSET &&
+        addr < ESP32C3_LEDC_OFFSET + ESP32C3_LEDC_SIZE) {
+        return m_arena ? readReg(addr) : 0;
+    }
+
     if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
         return m_arena ? readReg(addr) : 0;
     }
 
-    if (addr_in_range(addr + ESP32C3_IO_START_ADDR, DR_REG_RTC_I2C_BASE, DR_REG_RTC_I2C_BASE + 0x100)) {
+    if (size == 4 && !(phys_addr & 3)) {
+        if (addr_in_range(phys_addr, DR_REG_FE2_BASE,
+                          DR_REG_FE2_BASE + 0x1000)) {
+            registers = ms->fe2_registers;
+        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE,
+                                 DR_REG_FE_BASE + 0x1000)) {
+            registers = ms->fe_registers;
+        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE,
+                                 DR_REG_BB_BASE + 0x1000)) {
+            registers = ms->bb_registers;
+        }
+    }
+
+    if (registers) {
+        hwaddr base = addr_in_range(phys_addr, DR_REG_FE2_BASE,
+                                    DR_REG_FE2_BASE + 0x1000) ?
+                      DR_REG_FE2_BASE :
+                      addr_in_range(phys_addr, DR_REG_FE_BASE,
+                                    DR_REG_FE_BASE + 0x1000) ?
+                      DR_REG_FE_BASE : DR_REG_BB_BASE;
+        hwaddr offset = phys_addr - base;
+        uint32_t value = registers[offset / sizeof(uint32_t)];
+
+        if (base == DR_REG_FE_BASE &&
+            offset == ESP32C3_FE_IQ_EST_STATUS &&
+            (ms->fe_registers[ESP32C3_FE_IQ_EST_CTRL / sizeof(uint32_t)] &
+             ESP32C3_FE_IQ_EST_START)) {
+            value |= ESP32C3_FE_IQ_EST_DONE;
+        }
+        esp32c3_trace_phy_mmio(phys_addr, false, size, value);
+        return value;
+    }
+
+    if (addr_in_range(phys_addr, DR_REG_RTC_I2C_BASE, DR_REG_RTC_I2C_BASE + 0x100)) {
         return (uint32_t) 0xffffff;
-    } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
+    } else if (phys_addr == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
         /* Return "QEMU" as a 32-bit value */
         return 0x51454d55;
-    } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
+    } else if (phys_addr == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
         /* Return a random 32-bit value */
         static bool init = false;
         if (!init) {
@@ -192,9 +299,10 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
             init = true;
         }
         return rand();
-    } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_ASSIST_DEBUG_BASE + A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG) {
+    } else if (phys_addr == DR_REG_ASSIST_DEBUG_BASE + A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG) {
         return 0;
     } else {
+        esp32c3_trace_phy_mmio(addr + ESP32C3_IO_START_ADDR, false, size, 0);
 #if ESP32C3_IO_WARNING
         warn_report("[ESP32-C3] Unsupported read to $%08lx\n", ESP32C3_IO_START_ADDR + addr);
 #endif
@@ -204,10 +312,58 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 
 static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
+    Esp32C3MachineState *ms = opaque;
+    hwaddr phys_addr = ESP32C3_IO_START_ADDR + addr;
+    uint32_t *registers = NULL;
+
+    if (addr >= ESP32C3_LEDC_OFFSET &&
+        addr < ESP32C3_LEDC_OFFSET + ESP32C3_LEDC_SIZE) {
+        if (m_arena) {
+            writeReg(addr, value);
+        }
+        return;
+    }
+
     if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
         if (m_arena) {
             writeReg(addr, value);
         }
+        return;
+    }
+
+    if (size == 4 && !(phys_addr & 3)) {
+        if (addr_in_range(phys_addr, DR_REG_FE2_BASE,
+                          DR_REG_FE2_BASE + 0x1000)) {
+            registers = ms->fe2_registers;
+        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE,
+                                 DR_REG_FE_BASE + 0x1000)) {
+            registers = ms->fe_registers;
+        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE,
+                                 DR_REG_BB_BASE + 0x1000)) {
+            registers = ms->bb_registers;
+        }
+    }
+
+    if (registers) {
+        hwaddr base = addr_in_range(phys_addr, DR_REG_FE2_BASE,
+                                    DR_REG_FE2_BASE + 0x1000) ?
+                      DR_REG_FE2_BASE :
+                      addr_in_range(phys_addr, DR_REG_FE_BASE,
+                                    DR_REG_FE_BASE + 0x1000) ?
+                      DR_REG_FE_BASE : DR_REG_BB_BASE;
+        hwaddr offset = phys_addr - base;
+
+        registers[offset / sizeof(uint32_t)] = value;
+        if (base == DR_REG_FE_BASE && offset == ESP32C3_FE_IQ_EST_CTRL) {
+            if (value & ESP32C3_FE_IQ_EST_START) {
+                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS /
+                                 sizeof(uint32_t)] |= ESP32C3_FE_IQ_EST_DONE;
+            } else {
+                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS /
+                                 sizeof(uint32_t)] &= ~ESP32C3_FE_IQ_EST_DONE;
+            }
+        }
+        esp32c3_trace_phy_mmio(phys_addr, true, size, value);
         return;
     }
 
@@ -265,6 +421,119 @@ static void esp32c3_init_spi_flash(Esp32C3MachineState *ms, BlockBackend* blk)
 }
 
 
+static void esp32c3_update_mac_irq(Esp32C3MachineState *ms)
+{
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&ms->intmatrix),
+                                  ETS_WIFI_MAC_INTR_SOURCE),
+                 ms->eth_mac_irq_level || ms->wifi_mac_irq_level);
+}
+
+static void esp32c3_mac_irq_set(void *opaque, int source, int level)
+{
+    Esp32C3MachineState *ms = opaque;
+
+    if (source == 0) {
+        ms->eth_mac_irq_level = level != 0;
+    } else {
+        ms->wifi_mac_irq_level = level != 0;
+    }
+    esp32c3_update_mac_irq(ms);
+}
+
+static NICInfo *esp32c3_find_wifi_nic(void)
+{
+#if ESP32C3_WIFI_DIAGNOSTICS
+    qemu_log("esp32c3: searching %d NIC configuration(s) for model %s\n",
+             nb_nics, TYPE_ESP32C3_WIFI);
+#endif
+
+    for (int i = 0; i < nb_nics; i++) {
+        NICInfo *nd = &nd_table[i];
+
+#if ESP32C3_WIFI_DIAGNOSTICS
+        if (nd->used) {
+            qemu_log("esp32c3: NIC[%d] name=%s model=%s instantiated=%d\n",
+                     i, nd->name ? nd->name : "(anonymous)",
+                     nd->model ? nd->model : "(unspecified)",
+                     nd->instantiated);
+        }
+#endif
+        if (nd->used && nd->model &&
+            strcmp(nd->model, TYPE_ESP32C3_WIFI) == 0) {
+#if ESP32C3_WIFI_DIAGNOSTICS
+            qemu_log("esp32c3: selected Wi-Fi NIC[%d]\n", i);
+#endif
+            return nd;
+        }
+    }
+#if ESP32C3_WIFI_DIAGNOSTICS
+    qemu_log("esp32c3: no Wi-Fi NIC matched model %s\n",
+             TYPE_ESP32C3_WIFI);
+#endif
+    return NULL;
+}
+
+static void esp32c3_init_wifi(Esp32C3MachineState *ms)
+{
+    NICInfo *nd = esp32c3_find_wifi_nic();
+    SysBusDevice *sbd;
+    SysBusDevice *ana_sbd;
+
+    if (!nd) {
+        return;
+    }
+
+    object_initialize_child(OBJECT(ms), "wifi", &ms->wifi,
+                            TYPE_ESP32C3_WIFI);
+    ms->wifi_dev = DEVICE(&ms->wifi);
+    qdev_set_nic_properties(ms->wifi_dev, nd);
+#if ESP32C3_WIFI_DIAGNOSTICS
+    qemu_log("esp32c3: Wi-Fi NIC properties applied; instantiated=%d\n",
+             nd->instantiated);
+#endif
+
+    /* The guest derives its station MAC from the C3 factory-MAC eFuse. When
+     * no eFuse image was supplied, seed it with the selected QEMU NIC MAC so
+     * the 802.11 station identity and network backend identity agree. */
+    if (!ms->efuse.parent.blk) {
+        const uint8_t *mac = nd->macaddr.a;
+
+        ms->efuse.parent.efuses.blocks.rd_mac_spi_sys_0 =
+            (uint32_t)mac[5] | ((uint32_t)mac[4] << 8) |
+            ((uint32_t)mac[3] << 16) | ((uint32_t)mac[2] << 24);
+        ms->efuse.parent.efuses.blocks.rd_mac_spi_sys_1 =
+            (uint32_t)mac[1] | ((uint32_t)mac[0] << 8);
+#if ESP32C3_WIFI_DIAGNOSTICS
+        qemu_log("esp32c3: seeded factory MAC eFuse from Wi-Fi NIC "
+                 "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+#endif
+    }
+
+    /* Set the sibling link while both devices are attached and unrealized. */
+    object_initialize_child(OBJECT(ms), "ana", &ms->ana, TYPE_ESP32C3_ANA);
+    object_property_set_link(OBJECT(&ms->ana), "wifi",
+                             OBJECT(ms->wifi_dev), &error_fatal);
+
+    sbd = SYS_BUS_DEVICE(ms->wifi_dev);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        ESP32C3_WIFI_BASE,
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        ESP32C3_WIFI_MAC_BASE,
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+
+    ms->mac_irq[1] = qemu_allocate_irq(esp32c3_mac_irq_set, ms, 1);
+    sysbus_connect_irq(sbd, 0, ms->mac_irq[1]);
+
+    ana_sbd = SYS_BUS_DEVICE(&ms->ana);
+    sysbus_realize(ana_sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        DR_REG_RTC_I2C_BASE,
+                                        sysbus_mmio_get_region(ana_sbd, 0), 1);
+}
+
 static void esp32c3_init_openeth(Esp32C3MachineState *ms)
 {
     MemoryRegion* mr = NULL;
@@ -290,7 +559,8 @@ static void esp32c3_init_openeth(Esp32C3MachineState *ms)
     mr = sysbus_mmio_get_region(sbd, 1);
     memory_region_add_subregion_overlap(sys_mem, DR_REG_EMAC_BASE + 0x400, mr, 0);
 
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_ETH_MAC_INTR_SOURCE));
+    ms->mac_irq[0] = qemu_allocate_irq(esp32c3_mac_irq_set, ms, 0);
+    sysbus_connect_irq(sbd, 0, ms->mac_irq[0]);
 
 }
 
@@ -412,7 +682,7 @@ static void esp32c3_machine_init(MachineState *machine)
     qdev_realize(DEVICE(&ms->soc), NULL, &error_fatal);
 
     memory_region_init_io(&ms->iomem, OBJECT(&ms->soc), &esp32c3_io_ops,
-                          NULL, "esp32c3.iomem", 0xd1000);
+                          ms, "esp32c3.iomem", 0xd1000);
     memory_region_add_subregion(sys_mem, ESP32C3_IO_START_ADDR, &ms->iomem);
 
 
@@ -474,6 +744,8 @@ static void esp32c3_machine_init(MachineState *machine)
 
     /* Initialize OpenCores Ethernet controller now sicne it requires the interrupt matrix */
     esp32c3_init_openeth(ms);
+    /* Wi-Fi is optional and is enabled by -nic user,model=esp32c3_wifi. */
+    esp32c3_init_wifi(ms);
 
     /* USB Serial JTAG realization */
     {
@@ -569,6 +841,8 @@ static void esp32c3_machine_init(MachineState *machine)
         sysbus_realize(SYS_BUS_DEVICE(&ms->clock), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->clock), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
+        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->clock), 1);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSCON_BASE, mr, 1);
         /* Connect the IRQ lines to the interrupt matrix */
         for (int i = 0; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(&ms->clock), i,

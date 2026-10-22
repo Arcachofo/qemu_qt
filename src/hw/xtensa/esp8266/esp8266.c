@@ -21,38 +21,47 @@
 #include "hw/loader.h"
 #include "hw/sysbus.h"
 #include "hw/xtensa/xtensa_memory.h"
-#include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/xtensa/esp32/esp32_uart.h"
 #include "hw/xtensa/esp8266/esp8266_gpio.h"
 #include "hw/xtensa/esp8266/esp8266_frc1.h"
-#include "hw/xtensa/esp_common/esp32_slc.h"
-//#include "hw/xtensa/esp_common/esp32_simulide_bridge.h"
+#include "hw/xtensa/esp8266/esp8266.h"
+#include "target/xtensa/cpu.h"
 #include "hw/misc/unimp.h"
 #include "core-lx106/core-isa.h"
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
 #include "sysemu/cpus.h"
-#include "sysemu/blockdev.h"
-#include "sysemu/block-backend.h"
 #include "exec/exec-all.h"
 #include "elf.h"
+#include "system/simuliface.h"
+#include "exec/address-spaces.h"
+#include "net/net.h"
+#include "qemu/bswap.h"
 
 #define TYPE_ESP8266_CPU    XTENSA_CPU_TYPE_NAME("lx106")
-#define TYPE_ESP8266_MACHINE MACHINE_TYPE_NAME("esp8266-simul")
 
-OBJECT_DECLARE_SIMPLE_TYPE(Esp8266MachineState, ESP8266_MACHINE)
+static Esp8266MachineState *esp8266_active_machine;
 
-struct Esp8266MachineState {
-    MachineState parent;
-    XtensaCPU *cpu;
-    DeviceState *uart[2];
-    DeviceState *gpio;
-    MemoryRegion dport;
-    uint32_t dport_reg[0x40];
-    uint32_t fw_entry;
-    bool rom_loaded;
-};
+static void esp8266_simulide_interrupt(void)
+{
+    if( !m_arena || !m_arena->irqNumber || !esp8266_active_machine ) return;
+
+    uint8_t irq_number = m_arena->irqNumber;
+    uint64_t irq_level = m_arena->irqLevel;
+    m_arena->irqNumber = 0;
+
+    /* SimulIDE encodes UART RX bytes in bits 8-15 and marks them with bit 5. */
+    if( irq_number == 34 ) {
+        uart_set_interrupt(ESP32_UART(esp8266_active_machine->uart[0]), irq_level);
+    } else if( irq_number == 35 ) {
+        uart_set_interrupt(ESP32_UART(esp8266_active_machine->uart[1]), irq_level);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "esp8266: unsupported SimulIDE interrupt %u\n",
+                      irq_number);
+    }
+}
 
 /* The user application is loaded at the start of the IRAM, there is
  * no boot ROM in the machine. */
@@ -69,216 +78,7 @@ struct Esp8266MachineState {
 #define ESP8266_UART1_BASE  0x60000f00
 
 #define ESP8266_GPIO_BASE   0x60000300
-#define ESP8266_IOMUX_BASE  0x60000800
 #define ESP8266_FRC_BASE    0x60000600
-#define ESP8266_SPI0_BASE   0x60000200
-#define ESP8266_DPORT_BASE  0x3ff00000
-#define ESP8266_VIRTUAL_WIFI_BASE 0x60001000
-
-#define ESP8266_DPORT_SPI       0x03
-#define ESP8266_DPORT_MACADDR   0x14
-
-/* SPI flash controller register layout. */
-enum {
-    ESP8266_SPI_FLASH_CMD,
-    ESP8266_SPI_FLASH_ADDR,
-    ESP8266_SPI_FLASH_CTRL,
-    ESP8266_SPI_FLASH_CTRL1,
-    ESP8266_SPI_FLASH_STATUS,
-    ESP8266_SPI_FLASH_CTRL2,
-    ESP8266_SPI_FLASH_CLOCK,
-    ESP8266_SPI_FLASH_USER,
-    ESP8266_SPI_FLASH_USER1,
-    ESP8266_SPI_FLASH_USER2,
-    ESP8266_SPI_FLASH_USER3,
-    ESP8266_SPI_FLASH_PIN,
-    ESP8266_SPI_FLASH_SLAVE,
-    ESP8266_SPI_FLASH_SLAVE1,
-    ESP8266_SPI_FLASH_SLAVE2,
-    ESP8266_SPI_FLASH_SLAVE3,
-    ESP8266_SPI_FLASH_C0,
-    ESP8266_SPI_FLASH_C1,
-    ESP8266_SPI_FLASH_C2,
-    ESP8266_SPI_FLASH_C3,
-    ESP8266_SPI_FLASH_C4,
-    ESP8266_SPI_FLASH_C5,
-    ESP8266_SPI_FLASH_C6,
-    ESP8266_SPI_FLASH_C7,
-    ESP8266_SPI_FLASH_EXT0 = 0x3c,
-    ESP8266_SPI_FLASH_EXT1,
-    ESP8266_SPI_FLASH_EXT2,
-    ESP8266_SPI_FLASH_EXT3,
-    ESP8266_SPI_MAX,
-};
-
-#define ESP8266_MAX_FLASH_SZ (1 << 24)
-
-enum {
-    ESP8266_SPI_CMD_USR_SHIFT = 18,
-    ESP8266_SPI_CMD_WRDI_SHIFT = 29,
-    ESP8266_SPI_CMD_WREN_SHIFT = 30,
-    ESP8266_SPI_CMD_READ_SHIFT = 31,
-    ESP8266_SPI_STATUS_WRENABLE_SHIFT = 1,
-};
-
-#define ESP8266_SPI_FLASH_CTRL_ENABLE_AHB BIT(17)
-#define ESP8266_SPI_FLASH_USER_FLASH_MODE  BIT(2)
-
-typedef struct Esp8266SpiState {
-    MemoryRegion iomem;
-    MemoryRegion cache;
-    uint8_t *flash_image;
-    uint32_t reg[ESP8266_SPI_MAX];
-} Esp8266SpiState;
-
-static uint64_t esp8266_spi_read(void *opaque, hwaddr addr, unsigned size)
-{
-    Esp8266SpiState *s = opaque;
-
-    if (addr / 4 >= ESP8266_SPI_MAX || addr % 4 || size != 4) {
-        return 0;
-    }
-    return s->reg[addr / 4];
-}
-
-static void esp8266_spi_cmd(Esp8266SpiState *s, uint64_t val)
-{
-    if (val & BIT(ESP8266_SPI_CMD_READ_SHIFT)) {
-        if (s->reg[ESP8266_SPI_FLASH_USER] & ESP8266_SPI_FLASH_USER_FLASH_MODE
-            && s->flash_image) {
-            uint32_t offset = s->reg[ESP8266_SPI_FLASH_ADDR] & 0xffffff;
-            uint32_t length = (s->reg[ESP8266_SPI_FLASH_ADDR] >> 24) & 0xff;
-            memcpy(s->reg + ESP8266_SPI_FLASH_C0,
-                   s->flash_image + offset, (length + 3) & ~3u);
-        }
-    }
-    if (val & BIT(ESP8266_SPI_CMD_WRDI_SHIFT)) {
-        s->reg[ESP8266_SPI_FLASH_STATUS] &= ~BIT(ESP8266_SPI_STATUS_WRENABLE_SHIFT);
-    }
-    if (val & BIT(ESP8266_SPI_CMD_WREN_SHIFT)) {
-        s->reg[ESP8266_SPI_FLASH_STATUS] |= BIT(ESP8266_SPI_STATUS_WRENABLE_SHIFT);
-    }
-}
-
-static void esp8266_spi_write_ctrl(Esp8266SpiState *s, uint64_t val)
-{
-    s->reg[ESP8266_SPI_FLASH_CTRL] = val;
-    memory_region_set_enabled(&s->cache,
-                              val & ESP8266_SPI_FLASH_CTRL_ENABLE_AHB);
-}
-
-static void esp8266_spi_write(void *opaque, hwaddr addr, uint64_t val,
-                              unsigned size)
-{
-    Esp8266SpiState *s = opaque;
-
-    if (addr / 4 >= ESP8266_SPI_MAX || addr % 4 || size != 4) {
-        return;
-    }
-    unsigned reg = addr / 4;
-    switch (reg) {
-    case ESP8266_SPI_FLASH_CMD:
-        esp8266_spi_cmd(s, val);
-        break;
-    case ESP8266_SPI_FLASH_CTRL:
-        esp8266_spi_write_ctrl(s, val);
-        break;
-    case ESP8266_SPI_FLASH_STATUS:
-        /* Read-only register. */
-        break;
-    default:
-        s->reg[reg] = val;
-        break;
-    }
-}
-
-static uint64_t esp8266_spi_cache_read(void *opaque, hwaddr addr, unsigned size)
-{
-    Esp8266SpiState *s = opaque;
-
-    if (!s->flash_image) {
-        return 0;
-    }
-    uint32_t off = addr & (ESP8266_MAX_FLASH_SZ - 1);
-
-    switch (size) {
-    case 1:
-        return s->flash_image[off];
-    case 2:
-        return lduw_le_p(s->flash_image + off);
-    case 4:
-        return ldl_le_p(s->flash_image + off);
-    default:
-        return 0;
-    }
-}
-
-static void esp8266_spi_cache_write(void *opaque, hwaddr addr, uint64_t val,
-                                   unsigned size)
-{
-    /* The AHB cache window is a read-only view of the flash image. */
-}
-
-static const MemoryRegionOps esp8266_spi_cache_ops = {
-    .read = esp8266_spi_cache_read,
-    .write = esp8266_spi_cache_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
-    .impl.min_access_size = 1,
-    .impl.max_access_size = 4,
-};
-
-static void esp8266_spi_reset(void *opaque)
-{
-    Esp8266SpiState *s = opaque;
-
-    memset(s->reg, 0, sizeof(s->reg));
-    memory_region_set_enabled(&s->cache, false);
-}
-
-static const MemoryRegionOps esp8266_spi_ops = {
-    .read = esp8266_spi_read,
-    .write = esp8266_spi_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
-};
-
-static uint64_t esp8266_dport_read(void *opaque, hwaddr addr, unsigned size)
-{
-    Esp8266MachineState *ms = opaque;
-
-    if ((addr & 3) || size != 4) {
-        return 0;
-    }
-    return ms->dport_reg[(addr / 4) % ARRAY_SIZE(ms->dport_reg)];
-}
-
-static void esp8266_dport_write(void *opaque, hwaddr addr, uint64_t value,
-                                unsigned size)
-{
-    Esp8266MachineState *ms = opaque;
-
-    if ((addr & 3) || size != 4) {
-        return;
-    }
-
-    unsigned reg = (addr / 4) % ARRAY_SIZE(ms->dport_reg);
-    ms->dport_reg[reg] = value;
-    if (reg == ESP8266_DPORT_SPI && (value & 1)) {
-        /* The cache/SPI operation completes synchronously in this model. */
-        ms->dport_reg[reg] |= 2;
-    }
-}
-
-static const MemoryRegionOps esp8266_dport_ops = {
-    .read = esp8266_dport_read,
-    .write = esp8266_dport_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
-};
 
 static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
 {
@@ -292,10 +92,12 @@ static void esp8266_reset(void *opaque)
     Esp8266MachineState *ms = opaque;
 
     cpu_reset(CPU(ms->cpu));
-    memset(ms->dport_reg, 0, sizeof(ms->dport_reg));
-    ms->dport_reg[ESP8266_DPORT_MACADDR + 0] = 0x01234567;
-    ms->dport_reg[ESP8266_DPORT_MACADDR + 1] = 0x89abcdef;
-    ms->dport_reg[ESP8266_DPORT_MACADDR + 2] = 0x00008000;
+    esp8266_dport_reset(&ms->dport);
+    esp8266_iomux_reset(&ms->iomux);
+    esp8266_rtc_reset(&ms->rtc);
+    esp8266_i2c_reset(&ms->i2c);
+    esp8266_wdev_reset(&ms->wdev);
+    esp8266_spi_reset(&ms->spi);
 
     if (ms->rom_loaded) {
         /* Boot ROM is present: cpu_reset() already set PC to the
@@ -356,8 +158,7 @@ static bool esp8266_load_image(const uint8_t *image, size_t image_size,
         uint32_t length = ldl_le_p(image + offset + 4);
         offset += 8;
         if (length > 16 * MiB || offset + length > image_size) {
-            error_report("Invalid ESP8266 image segment %u length %u", i,
-                         length);
+            error_report("Invalid ESP8266 image segment %u length %u", i, length);
             exit(1);
         }
 
@@ -375,11 +176,37 @@ static bool esp8266_load_image(const uint8_t *image, size_t image_size,
 static void esp8266_machine_init(MachineState *machine)
 {
     Esp8266MachineState *ms = ESP8266_MACHINE(machine);
-    Esp8266SpiState *spi = NULL;
 
     ms->cpu = XTENSA_CPU(cpu_create(machine->cpu_type));
     ms->cpu->env.sregs[PRID] = 0;
     ms->fw_entry = ESP8266_IRAM_BASE;
+    esp8266_active_machine = ms;
+    setSimulideInterruptHandler(esp8266_simulide_interrupt);
+    updtCpuFreqHz(80000000);
+
+    /* Peripheral devices are created and realized before the first
+     * esp8266_reset() below: their instance_init builds the MMIO regions,
+     * timers and backing stores that the reset helpers touch. Address
+     * mapping happens later, next to the other window mappings. */
+    object_initialize_child(OBJECT(machine), "dport", &ms->dport,
+                            TYPE_ESP8266_DPORT);
+    object_initialize_child(OBJECT(machine), "iomux", &ms->iomux,
+                            TYPE_ESP8266_IOMUX);
+    object_initialize_child(OBJECT(machine), "rtc", &ms->rtc,
+                            TYPE_ESP8266_RTC);
+    object_initialize_child(OBJECT(machine), "i2c", &ms->i2c,
+                            TYPE_ESP8266_I2C);
+    object_initialize_child(OBJECT(machine), "spi", &ms->spi,
+                            TYPE_ESP8266_SPI);
+    object_initialize_child(OBJECT(machine), "wdev", &ms->wdev,
+                            TYPE_ESP8266_WDEV);
+    ms->wdev.ms = ms;
+    sysbus_realize(SYS_BUS_DEVICE(&ms->dport), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->iomux), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->rtc), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->i2c), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->spi), &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->wdev), &error_fatal);
 
     /* The lx106 config defines two reset vectors: RESET0 at 0x50000000
      * (unmapped) and RESET1 at 0x40000080 (ROM).  cpu_reset() selects
@@ -393,23 +220,15 @@ static void esp8266_machine_init(MachineState *machine)
     esp8266_reset(ms);
 
     /* Create the local memories described by the LX106 core config. */
-    xtensa_create_memory_regions(&ms->cpu->env.config->instrom, "esp8266.instrom",
-                                 get_system_memory());
-    xtensa_create_memory_regions(&ms->cpu->env.config->instram, "esp8266.instram",
-                                 get_system_memory());
-    xtensa_create_memory_regions(&ms->cpu->env.config->datarom, "esp8266.datarom",
-                                 get_system_memory());
-    xtensa_create_memory_regions(&ms->cpu->env.config->dataram, "esp8266.dataram",
-                                 get_system_memory());
-    xtensa_create_memory_regions(&ms->cpu->env.config->sysrom, "esp8266.sysrom",
-                                 get_system_memory());
-    xtensa_create_memory_regions(&ms->cpu->env.config->sysram, "esp8266.sysram",
-                                 get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->instrom, "esp8266.instrom", get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->instram, "esp8266.instram", get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->datarom, "esp8266.datarom", get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->dataram, "esp8266.dataram", get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->sysrom , "esp8266.sysrom" , get_system_memory());
+    xtensa_create_memory_regions(&ms->cpu->env.config->sysram , "esp8266.sysram" , get_system_memory());
 
-    memory_region_init_io(&ms->dport, OBJECT(machine), &esp8266_dport_ops, ms,
-                           "esp8266.dport", 0x10000);
     memory_region_add_subregion(get_system_memory(), ESP8266_DPORT_BASE,
-                                &ms->dport);
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->dport), 0));
 
     /* The LX106 core reports an XLMI data RAM at 0x3ff00000 (256 KiB).  The
      * lower 64 KiB of that range collides with the DPORT peripheral, so the
@@ -418,10 +237,8 @@ static void esp8266_machine_init(MachineState *machine)
      * with an unaligned/PIF error if it is left unmapped. */
     {
         static MemoryRegion xlmigap;
-        memory_region_init_ram(&xlmigap, NULL, "esp8266.xlmi-gap", 0x30000,
-                               &error_abort);
-        memory_region_add_subregion(get_system_memory(), 0x3ff10000,
-                                    &xlmigap);
+        memory_region_init_ram(&xlmigap, NULL, "esp8266.xlmi-gap", 0x30000, &error_abort);
+        memory_region_add_subregion(get_system_memory(), 0x3ff10000, &xlmigap);
     }
 
     bool have_fw = machine->firmware || machine->kernel_filename;
@@ -454,8 +271,7 @@ static void esp8266_machine_init(MachineState *machine)
      * firmware remains supported without it. */
     if (have_fw && is_e9) {
         const char *rom_name = ESP8266_CALL_USER_ROM_NAME;
-        g_autofree char *rom_filename =
-            qemu_find_file(QEMU_FILE_TYPE_BIOS, rom_name);
+        g_autofree char *rom_filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom_name);
         if (!rom_filename) {
             rom_name = ESP8266_ROM_NAME;
             rom_filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom_name);
@@ -466,8 +282,7 @@ static void esp8266_machine_init(MachineState *machine)
             g_autofree char *rom_data = NULL;
 
             if (!g_file_get_contents(rom_filename, &rom_data, &fsize, &gerr)) {
-                error_report("Could not read ESP8266 ROM '%s': %s",
-                             rom_filename, gerr->message);
+                error_report("Could not read ESP8266 ROM '%s': %s", rom_filename, gerr->message);
                 exit(1);
             }
             if (fsize < ESP8266_ROM_SIZE) {
@@ -475,9 +290,9 @@ static void esp8266_machine_init(MachineState *machine)
                 exit(1);
             }
 
-            rom_add_blob_fixed(rom_name, rom_data, ESP8266_ROM_SIZE,
-                               ESP8266_ROM_BASE);
+            rom_add_blob_fixed(rom_name, rom_data, ESP8266_ROM_SIZE, ESP8266_ROM_BASE);
             ms->rom_loaded = true;
+            printf("Qemu: ROM loaded: %s\n", rom_name );
         }
     }
 
@@ -489,53 +304,69 @@ static void esp8266_machine_init(MachineState *machine)
         qdev_prop_set_chr(ms->uart[i], "chardev", serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(ms->uart[i]), &error_fatal);
         hwaddr base = (i == 0) ? ESP8266_UART0_BASE : ESP8266_UART1_BASE;
-        memory_region_add_subregion(get_system_memory(), base,
-                                    sysbus_mmio_get_region(SYS_BUS_DEVICE(ms->uart[i]), 0));
+        memory_region_add_subregion(get_system_memory(), base, sysbus_mmio_get_region(SYS_BUS_DEVICE(ms->uart[i]), 0));
+        /* ext_irq_inputs[] is indexed by the LX106 extint order (IRQ 0-5,
+         * 8, 9, ...). ETS_UART_INUM and ETS_UART1_INUM are both IRQ 5 in the
+         * NONOS SDK (ets_sys.h), i.e. extint index 5. */
+        sysbus_connect_irq(SYS_BUS_DEVICE(ms->uart[i]), 0, xtensa_get_extints(&ms->cpu->env)[5]);
     }
 
     /* GPIO */
     DeviceState *gpio = qdev_new(TYPE_ESP8266_GPIO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
-    memory_region_add_subregion(get_system_memory(), ESP8266_GPIO_BASE,
-                                sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));
+    memory_region_add_subregion(get_system_memory(), ESP8266_GPIO_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));
     ms->gpio = gpio;
 
     /* SPI flash controller: register interface plus an AHB cache window at
-     * 0x40200000 that mirrors the flash image. The ROM enables it once it has
-     * configured the SPI clock (CTRL.ENABLE_AHB).  The window is modelled as
-     * an I/O region backed by a malloc'd copy of the flash image; this avoids
-     * memory_region_init_ram(), which hangs machine initialisation in this
-     * QEMU build. */
-    spi = g_malloc(sizeof(*spi));
-    memset(spi, 0, sizeof(*spi));
-    spi->flash_image = g_malloc0(ESP8266_MAX_FLASH_SZ);
-    memory_region_init_io(&spi->iomem, NULL, &esp8266_spi_ops, spi,
-                          "esp8266.spi0", 0x100);
-    memory_region_init_io(&spi->cache, NULL, &esp8266_spi_cache_ops, spi,
-                          "esp8266.flash", ESP8266_MAX_FLASH_SZ);
+     * 0x40200000 that mirrors the flash image. */
     memory_region_add_subregion(get_system_memory(), ESP8266_SPI0_BASE,
-                                &spi->iomem);
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi), 0));
     memory_region_add_subregion(get_system_memory(), ESP8266_IROM_BASE,
-                                &spi->cache);
-    memory_region_set_enabled(&spi->cache, false);
-    qemu_register_reset(esp8266_spi_reset, spi);
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi), 1));
 
-    /* FRC1 is a 23-bit countdown timer; external input 7 maps to IRQ 9. */
+    /* FRC1 is a 23-bit countdown timer; external input 7 maps to IRQ 9.
+     * FRC2 is the up-counter with the alarm that drives the SDK's os_timer
+     * queue (ETS_FRC2_INUM = IRQ 10, external input 8). */
     DeviceState *frc = qdev_new(TYPE_ESP8266_FRC1);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(frc), &error_fatal);
-    sysbus_connect_irq(SYS_BUS_DEVICE(frc), 0,
-                       xtensa_get_extints(&ms->cpu->env)[7]);
+    sysbus_connect_irq(SYS_BUS_DEVICE(frc), 0, xtensa_get_extints(&ms->cpu->env)[7]);
+    sysbus_connect_irq(SYS_BUS_DEVICE(frc), 1, xtensa_get_extints(&ms->cpu->env)[8]);
     /* Priority 2 so the FRC wins over the SimulIDE bridge (priority 1),
      * whose UART0 range (0x60000000..0x60000FFF) would otherwise shadow it */
-    memory_region_add_subregion_overlap(get_system_memory(), ESP8266_FRC_BASE,
-                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(frc), 0), 2);
+    memory_region_add_subregion_overlap(get_system_memory(), ESP8266_FRC_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(frc), 0), 2);
 
-    /* Peripheral register windows the ROM touches during init.  The
-     * exact device behaviour is irrelevant for now; it is enough that
-     * reads return zero instead of raising "unassigned" faults. */
-    create_unimplemented_device("esp8266.iomux", ESP8266_IOMUX_BASE, 0x1000);
-    create_unimplemented_device("esp8266.rtc",  0x60000700, 0x100);
-    create_unimplemented_device("esp8266.i2c",  0x60000d00, 0x100);
+    /* Peripheral windows touched by the ROM during initialization. */
+    memory_region_add_subregion(get_system_memory(), ESP8266_IOMUX_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->iomux), 0));
+
+    memory_region_add_subregion(get_system_memory(), ESP8266_RTC_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtc), 0));
+
+    memory_region_add_subregion(get_system_memory(), ESP8266_I2C_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c), 0));
+
+    memory_region_add_subregion(get_system_memory(), ESP8266_WDEV_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->wdev), 0));
+
+    memory_region_add_subregion_overlap(get_system_memory(), ESP8266_WIFI_RF_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->wdev), 1), 1);
+
+    memory_region_add_subregion(get_system_memory(), ESP8266_WIFI_PHY_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->wdev), 2));
+
+    /* Wi-Fi MAC: created only when a "-nic model=esp8266_wifi" is given. */
+    for (int i = 0; i < MAX_NICS; i++) {
+        NICInfo *nd = &nd_table[i];
+        if (nd->used && nd->model && strcmp(nd->model, TYPE_ESP8266_WIFI) == 0) {
+            DeviceState *wdev_nic = qdev_new(TYPE_ESP8266_WIFI);
+            ms->wifi = ESP8266_WIFI(wdev_nic);
+            ms->wifi->ms = ms;
+            qdev_set_nic_properties(wdev_nic, nd);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(wdev_nic), &error_fatal);
+            break;
+        }
+    }
+
     create_unimplemented_device("esp8266.sdio", 0x60000e00, 0x100);
 
     uint64_t entry = ESP8266_IRAM_BASE;
@@ -546,7 +377,7 @@ static void esp8266_machine_init(MachineState *machine)
         const char *fw = machine->firmware ? machine->firmware
                                            : machine->kernel_filename;
         int size = load_elf(fw, NULL, translate_phys_addr, ms->cpu,
-                            &entry, NULL, NULL, NULL, TARGET_BIG_ENDIAN,
+                            &entry, NULL, NULL, NULL, 0 /* little-endian */,
                             EM_XTENSA, 0, 0);
         if (size < 0) {
             g_autofree char *image = NULL;
@@ -559,7 +390,7 @@ static void esp8266_machine_init(MachineState *machine)
             }
             if (!esp8266_load_image((uint8_t *)image, image_size,
                                     CPU(ms->cpu)->as, &entry,
-                                    spi ? spi->flash_image : NULL)) {
+                                    ms->spi.flash_image)) {
                 if (image_size > ESP8266_RAW_MAX) {
                     error_report("Error: firmware image (%zu bytes) larger "
                                  "than IRAM (%d bytes)", image_size,
@@ -591,14 +422,6 @@ static void esp8266_machine_init(MachineState *machine)
     }
     qemu_log("esp8266: loaded firmware, entry point 0x%08" PRIx64 "\n", entry);
 
-    DeviceState *virtual_wifi = qdev_new(TYPE_ESP32_SLC);
-    qemu_configure_nic_device(virtual_wifi, true, NULL);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(virtual_wifi), &error_fatal);
-    memory_region_add_subregion(get_system_memory(), ESP8266_VIRTUAL_WIFI_BASE,
-                                sysbus_mmio_get_region(SYS_BUS_DEVICE(virtual_wifi), 0));
-
-    /* SimulIDE bridge shadows UART0/GPIO/UART1 (must be last, overlaps) */
-    /// esp8266_simulide_bridge_create(get_system_memory(), ms->rom_loaded ? ms->fw_entry : 0);
 }
 
 static void esp8266_machine_class_init(ObjectClass *oc, void *data)

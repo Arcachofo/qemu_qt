@@ -34,6 +34,8 @@
 #define DR_REG_EFUSE_BASE                       0x60008800
 #define DR_REG_NRX_BASE                         0x6001CC00
 #define DR_REG_BB_BASE                          0x6001D000
+#define DR_REG_WIFI_BASE                        (DR_REG_NRX_BASE - 0x0c00)
+#define DR_REG_WIFI_MAC_BASE                    0x60033000
 #define DR_REG_TIMERGROUP0_BASE                 0x6001F000
 #define DR_REG_TIMERGROUP1_BASE                 0x60020000
 #define DR_REG_SYSTIMER_BASE                    0x60023000

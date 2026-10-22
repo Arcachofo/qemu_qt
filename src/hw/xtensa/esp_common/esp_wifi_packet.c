@@ -31,15 +31,26 @@
 
 #include "net/net.h"
 
-#include "esp32_wlan.h"
-#include "esp32_wlan_packet.h"
+#include "hw/xtensa/esp_common/esp_wifi_packet.h"
 
-// the frame checksum isn't used so just put zero in there.
 void insertCRC(mac80211_frame *frame) {
-    unsigned long crc;
-    unsigned char *fcs = (unsigned char *)frame;
-    crc = 0;
-    memcpy(fcs+frame->frame_length, &crc, 4);
+    uint8_t *fcs = (uint8_t *)frame;
+    uint32_t crc = UINT32_MAX;
+
+    /* The ESP8266's NONOS receive path sees the 802.11 FCS as part of the
+     * packet and checks the RX status against it. Generate the on-air
+     * little-endian CRC32 instead of a zero placeholder. */
+    for (unsigned i = 0; i < frame->frame_length; i++) {
+        crc ^= fcs[i];
+        for (unsigned bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
+        }
+    }
+    crc = ~crc;
+    fcs[frame->frame_length] = crc;
+    fcs[frame->frame_length + 1] = crc >> 8;
+    fcs[frame->frame_length + 2] = crc >> 16;
+    fcs[frame->frame_length + 3] = crc >> 24;
     frame->frame_length += 4;
 }
 
@@ -59,13 +70,11 @@ static void add_tag(mac80211_frame *frame, int tag, int len, unsigned char bytes
     add_data(frame,len,bytes);
 }
 
-void Esp32_WLAN_init_ap_frame(Esp32WifiState *s, mac80211_frame *frame) {
+void Esp32_WLAN_init_ap_frame(EspWifiNetState *s, mac80211_frame *frame) {
     frame->sequence_control.sequence_number = s->inject_sequence_number++;
     if(s->mode == Esp32_Mode_Station){
-        if(s->ap_state == Esp32_WLAN__STATE_STA_ASSOCIATED)
-            memcpy(frame->source_address, s->macaddr, 6);
-        else
-            memcpy(frame->source_address, s->ap_macaddr, 6);
+        /* In station mode, replies are sent by the synthetic AP. */
+        memcpy(frame->source_address, s->ap_macaddr, 6);
         memcpy(frame->bssid_address, s->ap_macaddr, 6);
     }
     else{
@@ -85,7 +94,9 @@ static mac80211_frame *new_frame(unsigned type, unsigned subtype) {
     frame->frame_control.type = type;
     frame->frame_control.sub_type = subtype;
     frame->frame_control.flags = 0;
-    frame->duration_id = 314;
+    /* Management responses (beacons, probes, auth, association) do not
+     * reserve airtime for a following exchange. */
+    frame->duration_id = 0;
     frame->sequence_control.fragment_number = 0;
     frame->pos=0;
     return frame;
@@ -100,12 +111,13 @@ static void add_ssid(mac80211_frame *frame, const char *ssid) {
     add_tag(frame,IEEE80211_BEACON_PARAM_SSID,strlen(ssid),(uint8_t *)ssid);
 }
 
-mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap) {
+mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap,
+                                               uint64_t timestamp_us) {
     mac80211_frame *frame=new_frame(IEEE80211_TYPE_MGT,IEEE80211_TYPE_MGT_SUBTYPE_BEACON);
     frame->signal_strength=ap->sigstrength;
     memcpy(frame->destination_address,BROADCAST,6);
-    frame->beacon_info.timestamp=qemu_clock_get_ns(QEMU_CLOCK_REALTIME)/1000;
-    frame->beacon_info.interval=1000;
+    frame->beacon_info.timestamp=timestamp_us;
+    frame->beacon_info.interval=100;
     frame->beacon_info.capability=1;
     frame->pos=12;
     add_ssid(frame,ap->ssid);
@@ -135,7 +147,7 @@ static uint16_t in_cksum(uint16_t *addr, int len) {
     return (answer);
 }
 
-static mac80211_frame *Esp32_WLAN_create_dhcp_frame(Esp32WifiState *s, int cmd_size, uint8_t dhcp_commands[]) {
+static mac80211_frame *Esp32_WLAN_create_dhcp_frame(EspWifiNetState *s, int cmd_size, uint8_t dhcp_commands[]) {
     mac80211_frame *frame=new_frame(IEEE80211_TYPE_DATA,IEEE80211_TYPE_DATA_SUBTYPE_DATA);
     frame->frame_control.flags=1;
     add_data(frame,8,(uint8_t[]){ 0xaa, 0xaa ,0x03 ,00 ,00 ,00 ,8 ,00});
@@ -158,7 +170,7 @@ static mac80211_frame *Esp32_WLAN_create_dhcp_frame(Esp32WifiState *s, int cmd_s
     return frame;
 }
 
-mac80211_frame *Esp32_WLAN_create_dhcp_request(Esp32WifiState *s, uint8_t *ip) {
+mac80211_frame *Esp32_WLAN_create_dhcp_request(EspWifiNetState *s, uint8_t *ip) {
     uint8_t dhcp_commands[]={
         0x35, 1, 3,
         0x39, 2 ,5 ,0xdc ,
@@ -170,7 +182,7 @@ mac80211_frame *Esp32_WLAN_create_dhcp_request(Esp32WifiState *s, uint8_t *ip) {
     return Esp32_WLAN_create_dhcp_frame(s, sizeof(dhcp_commands),dhcp_commands);
 }
     
-mac80211_frame *Esp32_WLAN_create_dhcp_discover(Esp32WifiState *s) {
+mac80211_frame *Esp32_WLAN_create_dhcp_discover(EspWifiNetState *s) {
     uint8_t dhcp_commands[]={
         0x35, 1, 1,
         0x39, 2 ,5 ,0xdc ,
@@ -196,10 +208,11 @@ mac80211_frame *Esp32_WLAN_create_ack(void) {
     return frame;
 }
 
-mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap) {
+mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap,
+                                                 uint64_t timestamp_us) {
     mac80211_frame *frame=new_frame(IEEE80211_TYPE_MGT,IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP);
-    frame->beacon_info.timestamp=qemu_clock_get_ns(QEMU_CLOCK_REALTIME)/1000;
-    frame->beacon_info.interval=1000;
+    frame->beacon_info.timestamp=timestamp_us;
+    frame->beacon_info.interval=100;
     frame->beacon_info.capability=1;
     frame->pos=12;
     add_ssid(frame,ap->ssid);
@@ -286,18 +299,15 @@ mac80211_frame *Esp32_WLAN_create_disassociation(void) {
     return frame;
 }
 
-mac80211_frame *Esp32_WLAN_create_data_packet(Esp32WifiState *s, const uint8_t *buf, int size) {
+mac80211_frame *Esp32_WLAN_create_data_packet(EspWifiNetState *s, const uint8_t *buf, int size) {
     mac80211_frame *frame=new_frame(IEEE80211_TYPE_DATA,IEEE80211_TYPE_DATA_SUBTYPE_DATA);
 
-    frame->frame_control.flags = 0x2; /* from station back to station via AP */
+    /* The RX adapter exports this value as the radio RSSI metadata. */
+    frame->signal_strength = -25;
+    frame->frame_control.flags = 0x2; /* FromDS: AP to station */
     frame->duration_id = 44;
-    /* send message to wlan-device */
-    if(s->ap_state == Esp32_WLAN__STATE_STA_ASSOCIATED) {
-        memcpy(frame->destination_address, s->ap_macaddr, 6);
-        frame->frame_control.flags = 0x2;
-    }
-    else
-        memcpy(frame->destination_address, s->macaddr, 6);
+    /* Packets from the network backend are delivered to the station. */
+    memcpy(frame->destination_address, s->macaddr, 6);
     /* LLC */
     add_data(frame,6,(uint8_t[]){ 0xaa, 0xaa ,0x03 ,0 ,0 ,0});
     memcpy(frame->data_and_fcs+6, buf+12, size-12);

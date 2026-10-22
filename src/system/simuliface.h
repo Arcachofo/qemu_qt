@@ -89,6 +89,10 @@ int simuMain( int argc, char** argv );
 
 void updtCpuFreqHz( uint32_t clockHz );
 
+typedef void (*SimulideInterruptHandler)(void);
+void setSimulideInterruptHandler( SimulideInterruptHandler handler );
+bool dispatchSimulideInterrupt( void );
+
 void setInterrupt(void);
 
 #endif

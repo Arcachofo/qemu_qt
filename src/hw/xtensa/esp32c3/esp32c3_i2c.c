@@ -417,9 +417,23 @@ static uint32_t esp32c3_i2c_get_status_reg(ESP32C3I2CState *s)
 
 static void esp32c3_i2c_updt_frequency(ESP32C3I2CState *s)
 {
-    uint64_t period_ns = (s->low_period_reg & ESP32C3_I2C_PERIOD_FIELD_MASK) + 1 +
-                         (s->high_period_reg & ESP32C3_I2C_PERIOD_FIELD_MASK) + 7;
-    period_ns = period_ns * 1000000000 / ESP32C3_I2C_APB_HZ;
+    uint64_t period_cycles = (s->low_period_reg & ESP32C3_I2C_PERIOD_FIELD_MASK) + 1 +
+                             (s->high_period_reg & ESP32C3_I2C_PERIOD_FIELD_MASK) + 7;
+    uint32_t clock_hz = s->clock_hz;
+
+    if (s->has_clk_conf) {
+        period_cycles += (s->high_period_reg >> 9) & 0x7f;
+        uint32_t source_hz = FIELD_EX32(s->clk_conf_reg,
+                                        ESP32C3_I2C_CLK_CONF, SCLK_SEL) ?
+                             8000000U : 40000000U;
+        uint32_t divider = FIELD_EX32(s->clk_conf_reg,
+                                      ESP32C3_I2C_CLK_CONF, SCLK_DIV_NUM) + 1;
+        bool active = FIELD_EX32(s->clk_conf_reg,
+                                 ESP32C3_I2C_CLK_CONF, SCLK_ACTIVE);
+
+        clock_hz = active ? source_hz / divider : 0;
+    }
+    uint64_t period_ns = clock_hz ? period_cycles * 1000000000 / clock_hz : 0;
 
     if (s->period_ns == period_ns) {
         return;
@@ -458,6 +472,8 @@ static uint64_t esp32c3_i2c_read(void *opaque, hwaddr addr, unsigned int size)
     case A_ESP32C3_I2C_RSTART_SETUP: return s->rstart_setup_reg;
     case A_ESP32C3_I2C_STOP_HOLD:    return s->stop_hold_reg;
     case A_ESP32C3_I2C_STOP_SETUP:   return s->stop_setup_reg;
+    case A_ESP32C3_I2C_CLK_CONF:
+        return s->has_clk_conf ? s->clk_conf_reg : 0;
     default:                         return 0;
     }
 }
@@ -499,6 +515,12 @@ static void esp32c3_i2c_write(void *opaque, hwaddr addr, uint64_t value, unsigne
     case A_ESP32C3_I2C_RSTART_SETUP: s->rstart_setup_reg = value; break;
     case A_ESP32C3_I2C_STOP_HOLD:    s->stop_hold_reg    = value; break;
     case A_ESP32C3_I2C_STOP_SETUP:   s->stop_setup_reg   = value; break;
+    case A_ESP32C3_I2C_CLK_CONF:
+        if (s->has_clk_conf) {
+            s->clk_conf_reg = value;
+            esp32c3_i2c_updt_frequency(s);
+        }
+        break;
     default:  break;
     }
 }
@@ -527,6 +549,7 @@ static void esp32c3_i2c_reset(DeviceState *dev)
     s->sda_sample_reg = 0;
     s->high_period_reg = 0;
     s->low_period_reg = 0;
+    s->clk_conf_reg = s->has_clk_conf ? (1 << 21) : 0;
     s->start_hold_reg = 0;
     s->rstart_setup_reg = 0;
     s->stop_hold_reg = 0;
@@ -554,6 +577,7 @@ static void esp32c3_i2c_init(Object *obj)
 
     fifo8_create(&s->tx_fifo, ESP32C3_I2C_FIFO_LENGTH);
     fifo8_create(&s->rx_fifo, ESP32C3_I2C_FIFO_LENGTH);
+    s->clock_hz = ESP32C3_I2C_APB_HZ;
 
     timer_init_ns(&s->event_timer, QEMU_CLOCK_VIRTUAL, esp32c3_i2c_event, s);
 }

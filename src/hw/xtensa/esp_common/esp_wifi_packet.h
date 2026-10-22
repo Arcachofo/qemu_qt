@@ -28,17 +28,18 @@
  *
  */
 
-#ifndef esp32_wlan_packet_h
-#define esp32_wlan_packet_h 1
+#ifndef ESP_WIFI_PACKET_H
+#define ESP_WIFI_PACKET_H
 
-#include "esp32_wlan.h"
-#include "hw/xtensa/esp32/esp32_wifi.h"
+#include "hw/xtensa/esp_common/esp_wifi_net.h"
 
-void Esp32_WLAN_init_ap_frame(Esp32WifiState *s, struct mac80211_frame *frame);
+void Esp32_WLAN_init_ap_frame(EspWifiNetState *s, struct mac80211_frame *frame);
 int Esp32_WLAN_dumpFrame(struct mac80211_frame *frame, int frame_len, char *filename);
-void Esp32_WLAN_insert_frame(Esp32WifiState *s, struct mac80211_frame *frame);
-struct mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap);
-struct mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap);
+void Esp32_WLAN_insert_frame(EspWifiNetState *s, struct mac80211_frame *frame);
+struct mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap,
+                                                      uint64_t timestamp_us);
+struct mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap,
+                                                         uint64_t timestamp_us);
 struct mac80211_frame *Esp32_WLAN_create_probe_request(access_point_info *ap);
 struct mac80211_frame *Esp32_WLAN_create_authentication_request(void);
 struct mac80211_frame *Esp32_WLAN_create_authentication_response(access_point_info *ap);
@@ -46,11 +47,11 @@ struct mac80211_frame *Esp32_WLAN_create_deauthentication(void);
 struct mac80211_frame *Esp32_WLAN_create_association_request(access_point_info *ap);
 struct mac80211_frame *Esp32_WLAN_create_association_response(access_point_info *ap);
 struct mac80211_frame *Esp32_WLAN_create_disassociation(void);
-struct mac80211_frame *Esp32_WLAN_create_data_reply(Esp32WifiState *s, struct mac80211_frame *incoming);
-struct mac80211_frame *Esp32_WLAN_create_data_packet(Esp32WifiState *s, const uint8_t *buf, int size);
+struct mac80211_frame *Esp32_WLAN_create_data_reply(EspWifiNetState *s, struct mac80211_frame *incoming);
+struct mac80211_frame *Esp32_WLAN_create_data_packet(EspWifiNetState *s, const uint8_t *buf, int size);
 struct mac80211_frame *Esp32_WLAN_create_ack(void);
-struct mac80211_frame *Esp32_WLAN_create_dhcp_discover(Esp32WifiState *s);
-struct mac80211_frame *Esp32_WLAN_create_dhcp_request(Esp32WifiState *s, uint8_t *ip);
+struct mac80211_frame *Esp32_WLAN_create_dhcp_discover(EspWifiNetState *s);
+struct mac80211_frame *Esp32_WLAN_create_dhcp_request(EspWifiNetState *s, uint8_t *ip);
 void insertCRC(mac80211_frame *frame);
 
-#endif // esp32_wlan_packet_h
+#endif /* ESP_WIFI_PACKET_H */

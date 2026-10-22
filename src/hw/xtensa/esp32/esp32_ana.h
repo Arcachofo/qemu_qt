@@ -11,6 +11,6 @@ typedef struct Esp32AnaState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     uint32_t mem[1024];
+    struct Esp32WifiState *wifi;
 } Esp32AnaState;
-
 

@@ -16,12 +16,14 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/xtensa/esp32s3/esp32s3_rng.h"
+#include "hw/xtensa/esp32s3/esp32s3_wifi.h"
 
 
 static uint64_t esp32s3_rng_read(void *opaque, hwaddr addr, unsigned int size)
 {
     uint32_t r = 0;
     qemu_guest_getrandom_nofail(&r, sizeof(r));
+    esp32s3_wifi_trace_mmio("rng", ESP32S3_RNG_BASE + addr, false, size, r);
     return r;
 }
 

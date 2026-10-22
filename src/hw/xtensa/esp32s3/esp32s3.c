@@ -45,6 +45,7 @@
 #include "elf.h"
 
 #include "hw/xtensa/esp32s3/esp32s3_spi.h"
+#include "hw/xtensa/esp32s3/esp32s3_gp_spi.h"
 #include "hw/xtensa/esp32s3/esp32s3_cache.h"
 #include "hw/xtensa/esp32s3/esp32s3_uart.h"
 #include "hw/xtensa/esp32s3/esp32s3_rng.h"
@@ -60,13 +61,16 @@
 #include "hw/xtensa/esp32c3/esp32c3_timg.h"
 #include "hw/xtensa/esp32s3/esp32s3_systimer.h"
 #include "hw/xtensa/esp32s3/esp32s3_gpio.h"
+#include "hw/xtensa/esp32s3/esp32s3_i2c.h"
 #include "hw/xtensa/esp32s3/esp32s3_xts_aes.h"
 #include "hw/xtensa/esp32s3/esp32s3_pms.h"
+#include "hw/xtensa/esp32s3/esp32s3_wifi.h"
 
 #include "cpu_esp32s3.h"
 
 #include "hw/xtensa/esp32c3/esp32c3_jtag.h"
 #include "hw/xtensa/esp_common/esp_rgb.h"
+#include "system/simuliface.h"
 
 #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
 #define ESP32S3_SOC(obj) OBJECT_CHECK(Esp32s3SocState, (obj), TYPE_ESP32S3_SOC)
@@ -111,6 +115,30 @@ static const struct MemmapEntry {
 #define ESP32S3_SOC_RESET_ALL       (ESP32S3_SOC_RESET_RTC | ESP32S3_SOC_RESET_DIG)
 
 #define ESP32S3_IO_WARNING  0
+/* S3 SDK fe_reg.h / nrx_reg.h / bb_reg.h RF windows. */
+#define ESP32S3_RF_REGS_SIZE 0x1000
+#define ESP32S3_NRX_REGS_SIZE (DR_REG_BB_BASE - DR_REG_NRX_BASE)
+#define ESP32S3_FE_PBUS_STATUS (DR_REG_FE_BASE + 0x110)
+#define ESP32S3_FE_PBUS_BUSY  (1U << 31)
+#define ESP32S3_FE_PBUS_READ_STATUS (DR_REG_FE_BASE + 0x174)
+#define ESP32S3_FE_PBUS_READ_READY (1U << 16)
+#define ESP32S3_REGI2C_BASE 0x6000e000
+#define ESP32S3_REGI2C_WIFI_CHANNEL (ESP32S3_REGI2C_BASE + 0x150)
+#define ESP32S3_REGI2C_REGS_SIZE 0x200
+#define ESP32S3_REGI2C_ANA_CONF0 (ESP32S3_REGI2C_BASE + 0x040)
+#define ESP32S3_REGI2C_BBPLL_DONE (1U << 24)
+#define ESP32S3_REGI2C_TXDC_STATUS (ESP32S3_REGI2C_BASE + 0x04c)
+#define ESP32S3_REGI2C_TXDC_DONE (1U << 24)
+#define ESP32S3_REGI2C_PKDET_STATUS (ESP32S3_REGI2C_BASE + 0x050)
+#define ESP32S3_REGI2C_PKDET_DONE_MASK (7U << 24)
+#define ESP32S3_SENS_TSENS_CTRL (DR_REG_SENS_BASE + 0x050)
+#define ESP32S3_SENS_TSENS_READY (1U << 8)
+#define ESP32S3_SENS_TSENS_OUT_MASK 0xffU
+#define ESP32S3_SENS_TSENS_OUT_VALUE 0x80U
+#define ESP32S3_IOMUX_BRIDGE_BASE (DR_REG_IO_MUX_BASE & 0x000fffff)
+#define ESP32S3_IOMUX_LAST_OFFSET 0xc4
+#define ESP32S3_LEDC_BRIDGE_BASE  (DR_REG_LEDC_BASE - DR_REG_UART_BASE)
+#define ESP32S3_LEDC_BRIDGE_SIZE  0x100
 
 typedef struct Esp32s3SocState {
     /*< private >*/
@@ -120,6 +148,7 @@ typedef struct Esp32s3SocState {
     XtensaCPU cpu[ESP32S3_CPU_COUNT];
     Esp32s3IntMatrixState intmatrix;
     ESP32S3UARTState uart[ESP32S3_UART_COUNT];
+    ESP32S3I2CState i2c[ESP32S3_I2C_COUNT];
     ESP32S3GPIOState gpio;
     Esp32s3RngState rng;
 
@@ -130,6 +159,8 @@ typedef struct Esp32s3SocState {
 
     MemoryRegion cpu_specific_mem[ESP32S3_CPU_COUNT];
     ESP32S3SpiState spi1;
+    ESP32S3GpSpiState spi2;
+    ESP32S3GpSpiState spi3;
     ESP32S3CacheState cache;
     ESP32S3EfuseState efuse;
     ESP32S3ClockState clock;
@@ -142,6 +173,7 @@ typedef struct Esp32s3SocState {
     ESP32S3PmsState pms;
 
     ESP32S3XtsAesState xts_aes;
+    Esp32s3WifiState wifi;
     ESP32C3TimgState timg[2];
     ESP32S3SysTimerState systimer;
 
@@ -150,7 +182,16 @@ typedef struct Esp32s3SocState {
 
     MemoryRegion iomem;
     DeviceState *eth;
+    DeviceState *wifi_dev;
     SsiPsramState *psram;
+
+    /* S3 FE/FE2/NRX/BB register state used during PHY power-up/calibration. */
+    uint32_t fe2_regs[ESP32S3_RF_REGS_SIZE / sizeof(uint32_t)];
+    uint32_t fe_regs[ESP32S3_RF_REGS_SIZE / sizeof(uint32_t)];
+    uint32_t nrx_regs[ESP32S3_NRX_REGS_SIZE / sizeof(uint32_t)];
+    uint32_t bb_regs[ESP32S3_RF_REGS_SIZE / sizeof(uint32_t)];
+    uint32_t regi2c_regs[ESP32S3_REGI2C_REGS_SIZE / sizeof(uint32_t)];
+    uint32_t sens_tsens_ctrl;
 
     uint32_t requested_reset;
 } Esp32s3SocState;
@@ -206,6 +247,18 @@ static void esp32s3_soc_reset(DeviceState *dev)
         device_cold_reset(DEVICE(&s->intmatrix));
         for (int i = 0; i < ESP32S3_UART_COUNT; ++i) {
             device_cold_reset(DEVICE(&s->uart[i]));
+        }
+        for (int i = 0; i < ESP32S3_I2C_COUNT; ++i) {
+            device_cold_reset(DEVICE(&s->i2c[i]));
+        }
+        memset(s->fe2_regs, 0, sizeof(s->fe2_regs));
+        memset(s->fe_regs, 0, sizeof(s->fe_regs));
+        memset(s->nrx_regs, 0, sizeof(s->nrx_regs));
+        memset(s->bb_regs, 0, sizeof(s->bb_regs));
+        memset(s->regi2c_regs, 0, sizeof(s->regi2c_regs));
+        s->sens_tsens_ctrl = 0;
+        if (s->wifi_dev) {
+            device_cold_reset(s->wifi_dev);
         }
     }
     if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
@@ -320,6 +373,45 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_ETH_MAC_INTR_SOURCE));
 }
 
+static NICInfo *esp32s3_find_wifi_nic(void)
+{
+    for (int i = 0; i < nb_nics; i++) {
+        NICInfo *nd = &nd_table[i];
+
+        if (nd->used && nd->model &&
+            strcmp(nd->model, TYPE_ESP32S3_WIFI) == 0) {
+            return nd;
+        }
+    }
+    return NULL;
+}
+
+static void esp32s3_init_wifi(Esp32s3SocState *s)
+{
+    NICInfo *nd = esp32s3_find_wifi_nic();
+    SysBusDevice *sbd;
+
+    if (!s->wifi_dev || !nd) {
+        return;
+    }
+
+    qdev_set_nic_properties(s->wifi_dev, nd);
+    memcpy(s->wifi.net.macaddr, s->wifi.conf.macaddr.a,
+           sizeof(s->wifi.net.macaddr));
+
+    sbd = SYS_BUS_DEVICE(s->wifi_dev);
+    sysbus_realize(sbd, &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        ESP32S3_WIFI_BASE,
+                                        sysbus_mmio_get_region(sbd, 0), 1);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        ESP32S3_WIFI_MAC_BASE,
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0,
+                       qdev_get_gpio_in(DEVICE(&s->intmatrix),
+                                        ETS_WIFI_MAC_INTR_SOURCE));
+}
+
 
 static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
 {
@@ -397,6 +489,26 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
                            qdev_get_gpio_in(intmatrix_dev, ETS_UART0_INTR_SOURCE + i));
     }
 
+    /* The S3 has two C3-compatible high-performance I2C controllers. */
+    {
+        const hwaddr i2c_base[] = {
+            DR_REG_I2C_EXT_BASE,
+            DR_REG_I2C1_EXT_BASE,
+        };
+        const int i2c_irq[] = {
+            ETS_I2C_EXT0_INTR_SOURCE,
+            ETS_I2C_EXT1_INTR_SOURCE,
+        };
+
+        for (int i = 0; i < ESP32S3_I2C_COUNT; ++i) {
+            s->i2c[i].number = i;
+            sysbus_realize(SYS_BUS_DEVICE(&s->i2c[i]), &error_fatal);
+            esp32s3_soc_add_periph_device(sys_mem, &s->i2c[i], i2c_base[i]);
+            sysbus_connect_irq(SYS_BUS_DEVICE(&s->i2c[i]), 0,
+                               qdev_get_gpio_in(intmatrix_dev, i2c_irq[i]));
+        }
+    }
+
 
     /* Emulation of APB_CTRL_DATE_REG, needed for ECO3 revision detection.
      * This is a small hack to avoid creating a whole new device just to emulate one
@@ -415,19 +527,162 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
 }
 
 
+static uint32_t *esp32s3_analog_reg_ptr(Esp32s3SocState *s, hwaddr phys_addr)
+{
+    if (phys_addr == ESP32S3_SENS_TSENS_CTRL) {
+        return &s->sens_tsens_ctrl;
+    }
+    if (phys_addr >= ESP32S3_REGI2C_BASE &&
+        phys_addr < ESP32S3_REGI2C_BASE + ESP32S3_REGI2C_REGS_SIZE) {
+        return &s->regi2c_regs[(phys_addr - ESP32S3_REGI2C_BASE) /
+                               sizeof(uint32_t)];
+    }
+    if (phys_addr >= DR_REG_FE2_BASE &&
+        phys_addr < DR_REG_FE2_BASE + ESP32S3_RF_REGS_SIZE) {
+        return &s->fe2_regs[(phys_addr - DR_REG_FE2_BASE) / sizeof(uint32_t)];
+    }
+    if (phys_addr >= DR_REG_FE_BASE &&
+        phys_addr < DR_REG_FE_BASE + ESP32S3_RF_REGS_SIZE) {
+        return &s->fe_regs[(phys_addr - DR_REG_FE_BASE) / sizeof(uint32_t)];
+    }
+    if (phys_addr >= DR_REG_NRX_BASE && phys_addr < DR_REG_BB_BASE) {
+        return &s->nrx_regs[(phys_addr - DR_REG_NRX_BASE) / sizeof(uint32_t)];
+    }
+    if (phys_addr >= DR_REG_BB_BASE &&
+        phys_addr < DR_REG_BB_BASE + ESP32S3_RF_REGS_SIZE) {
+        return &s->bb_regs[(phys_addr - DR_REG_BB_BASE) / sizeof(uint32_t)];
+    }
+    return NULL;
+}
+
+static bool esp32s3_iomux_offset_valid(hwaddr offset)
+{
+    if (offset < 0x04 || offset > 0xc4 || (offset & 3)) {
+        return false;
+    }
+
+    uint pin = (offset - 0x04) / sizeof(uint32_t);
+    return pin < 22 || pin > 25;
+}
+
 static uint64_t esp32s3_io_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    Esp32s3SocState *s = opaque;
+    hwaddr phys_addr = ESP32S3_IO_START_ADDR + addr;
+    uint32_t *reg = esp32s3_analog_reg_ptr(s, phys_addr);
+    uint64_t value = 0;
+
+    if (addr >= ESP32S3_LEDC_BRIDGE_BASE &&
+        addr < ESP32S3_LEDC_BRIDGE_BASE + ESP32S3_LEDC_BRIDGE_SIZE) {
+        return m_arena ? readReg(addr) : 0;
+    }
+
+    if (addr >= ESP32S3_IOMUX_BRIDGE_BASE &&
+        addr <= ESP32S3_IOMUX_BRIDGE_BASE + ESP32S3_IOMUX_LAST_OFFSET) {
+        if (size == sizeof(uint32_t) &&
+            esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE)) {
+            return m_arena ? readReg(addr) : 0;
+        }
+        return 0;
+    }
+
+    /* The ROM's PBUS force-test routine waits while bit 31 is set. Preserve
+     * FE configuration bits while reporting the emulated transaction done. */
+    if (phys_addr == ESP32S3_SENS_TSENS_CTRL) {
+        /* S3 sens_reg.h marks READY as RO; provide a stable nominal raw value. */
+        value = (reg ? (*reg & ~(ESP32S3_SENS_TSENS_READY |
+                                 ESP32S3_SENS_TSENS_OUT_MASK)) : 0) |
+                ESP32S3_SENS_TSENS_READY | ESP32S3_SENS_TSENS_OUT_VALUE;
+    } else if (phys_addr == ESP32S3_FE_PBUS_STATUS) {
+        value = reg ? (*reg & ~ESP32S3_FE_PBUS_BUSY) : 0;
+    } else if (phys_addr == ESP32S3_FE_PBUS_READ_STATUS) {
+        /* ram_iq_est_enable waits for bit 16 before consuming the PBUS result. */
+        value = (reg ? *reg & ~ESP32S3_FE_PBUS_READ_READY : 0) |
+                ESP32S3_FE_PBUS_READ_READY;
+    } else if (phys_addr == ESP32S3_REGI2C_ANA_CONF0) {
+        /* S3 regi2c_defs.h exposes BBPLL_CAL_DONE at bit 24. */
+        value = (reg ? *reg : 0) | ESP32S3_REGI2C_BBPLL_DONE;
+    } else if (phys_addr == ESP32S3_REGI2C_TXDC_STATUS) {
+        /* Observed in the S3 ROM PHY txdc_cal_v70 polling loop. */
+        value = (reg ? *reg : 0) | ESP32S3_REGI2C_TXDC_DONE;
+    } else if (phys_addr == ESP32S3_REGI2C_PKDET_STATUS) {
+        /* ROM rom_pkdet_vol_start waits for status[26:24] == 7. */
+        value = reg ? ((*reg & ~ESP32S3_REGI2C_PKDET_DONE_MASK) |
+                       ESP32S3_REGI2C_PKDET_DONE_MASK) :
+                      ESP32S3_REGI2C_PKDET_DONE_MASK;
+    } else if (reg) {
+        value = *reg;
+    }
+
+    esp32s3_wifi_trace_mmio("fallback", phys_addr, false, size, value);
 #if ESP32S3_IO_WARNING
-    warn_report("[ESP32-S3] Unsupported read to $%08lx, size = %i\n", ESP32S3_IO_START_ADDR + addr, size);
+    if (!reg) {
+        warn_report("[ESP32-S3] Unsupported read to $%08lx, size = %i\n",
+                    phys_addr, size);
+    }
 #endif
-    return 0;
+    return value;
 }
 
 
 static void esp32s3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
+    Esp32s3SocState *s = opaque;
+    hwaddr phys_addr = ESP32S3_IO_START_ADDR + addr;
+    uint32_t *reg = esp32s3_analog_reg_ptr(s, phys_addr);
+
+    if (addr >= ESP32S3_LEDC_BRIDGE_BASE &&
+        addr < ESP32S3_LEDC_BRIDGE_BASE + ESP32S3_LEDC_BRIDGE_SIZE) {
+        if (m_arena) {
+            writeReg(addr, value);
+        }
+        return;
+    }
+
+    if (addr >= ESP32S3_IOMUX_BRIDGE_BASE &&
+        addr <= ESP32S3_IOMUX_BRIDGE_BASE + ESP32S3_IOMUX_LAST_OFFSET) {
+        if (size == sizeof(uint32_t) &&
+            esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE) && m_arena) {
+            writeReg(addr, value);
+        }
+        return;
+    }
+
+    esp32s3_wifi_trace_mmio("fallback", phys_addr, true, size, value);
+    if (phys_addr == ESP32S3_REGI2C_WIFI_CHANNEL && s->wifi_dev) {
+        /* S3 set_chan_freq_sw_start encodes 2.4 GHz channels as 5 * channel + 7
+         * in bits 20-27 of the REGI2C command. */
+        uint32_t encoded_channel = (value & 0x0ff00000) >> 20;
+
+        if (encoded_channel >= 12 && encoded_channel <= 77 &&
+            (encoded_channel - 7) % 5 == 0) {
+            int channel = (encoded_channel - 7) / 5;
+
+            if (s->wifi.net.channel != channel) {
+#if ESP32S3_WIFI_DIAGNOSTICS
+                fprintf(stderr,
+                        "[esp32s3-wifi] channel tune value=0x%08" PRIx64
+                        " channel=%d\n", value, channel);
+                fflush(stderr);
+#endif
+                s->wifi.net.channel = channel;
+            }
+        }
+    }
+    if (reg) {
+        if (phys_addr == ESP32S3_FE_PBUS_STATUS) {
+            *reg = value & ~ESP32S3_FE_PBUS_BUSY;
+        } else if (phys_addr == ESP32S3_SENS_TSENS_CTRL) {
+            *reg = value & ~(ESP32S3_SENS_TSENS_READY |
+                             ESP32S3_SENS_TSENS_OUT_MASK);
+        } else {
+            *reg = value;
+        }
+    }
 #if ESP32S3_IO_WARNING
-        warn_report("[ESP32-S3] Unsupported write $%08lx = %08lx\n", ESP32S3_IO_START_ADDR + addr, value);
+    if (!reg) {
+        warn_report("[ESP32-S3] Unsupported write $%08lx = %08lx\n", phys_addr, value);
+    }
 #endif
 }
 
@@ -489,6 +744,11 @@ static void esp32s3_soc_init(Object *obj)
         object_initialize_child(obj, name, &s->uart[i], TYPE_ESP32S3_UART);
     }
 
+    for (int i = 0; i < ESP32S3_I2C_COUNT; ++i) {
+        snprintf(name, sizeof(name), "i2c%d", i);
+        object_initialize_child(obj, name, &s->i2c[i], TYPE_ESP32S3_I2C);
+    }
+
     object_property_add_alias(obj, "serial0", OBJECT(&s->uart[0]), "chardev");
     object_property_add_alias(obj, "serial1", OBJECT(&s->uart[1]), "chardev");
     // object_property_add_alias(obj, "serial2", OBJECT(&s->uart[2]), "chardev");
@@ -497,6 +757,12 @@ static void esp32s3_soc_init(Object *obj)
     // qdev_prop_set_chr(DEVICE(&s->uart[2]), "chardev", serial_hd(2));
 
     object_initialize_child(obj, "intmatrix", &s->intmatrix, TYPE_ESP32S3_INTMATRIX);
+
+    if (esp32s3_find_wifi_nic()) {
+        object_initialize_child(obj, "wifi", &s->wifi,
+                                TYPE_ESP32S3_WIFI);
+        s->wifi_dev = DEVICE(&s->wifi);
+    }
 
     object_initialize_child(obj, "rtc_cntl", &s->rtc_cntl, TYPE_ESP32S3_RTC_CNTL);
 
@@ -579,7 +845,7 @@ static void esp32s3_machine_init(MachineState *machine)
 
 
     memory_region_init_io(&ss->iomem, OBJECT(&ss->cpu[0]), &esp32s3_io_ops,
-                          NULL, "esp32s3.iomem", 0xd1000);
+                          ss, "esp32s3.iomem", 0xd1000);
     memory_region_add_subregion(sys_mem, ESP32S3_IO_START_ADDR, &ss->iomem);
 
     // qdev_prop_set_chr(DEVICE(ss), "serial0", serial_hd(0));
@@ -590,6 +856,8 @@ static void esp32s3_machine_init(MachineState *machine)
 
     object_initialize_child(OBJECT(ss), "extmem", &ss->cache, TYPE_ESP32S3_CACHE);
     object_initialize_child(OBJECT(ss), "spi1", &ss->spi1, TYPE_ESP32S3_SPI);
+    object_initialize_child(OBJECT(ss), "spi2", &ss->spi2, TYPE_ESP32S3_GP_SPI);
+    object_initialize_child(OBJECT(ss), "spi3", &ss->spi3, TYPE_ESP32S3_GP_SPI);
     object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
     object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
     object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -642,6 +910,20 @@ static void esp32s3_machine_init(MachineState *machine)
         }
     }
 
+    /* GP-SPI2 and GP-SPI3 controllers bridged to SimulIDE's GPIO matrix. */
+    {
+        ESP32S3GpSpiState *spi[] = { &ss->spi2, &ss->spi3 };
+        const hwaddr base[] = { DR_REG_SPI2_BASE, DR_REG_SPI3_BASE };
+        const int irq_source[] = { ETS_SPI2_INTR_SOURCE, ETS_SPI3_INTR_SOURCE };
+        for (int i = 0; i < ARRAY_SIZE(spi); ++i) {
+            sysbus_realize(SYS_BUS_DEVICE(spi[i]), &error_fatal);
+            MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(spi[i]), 0);
+            memory_region_add_subregion_overlap(sys_mem, base[i], mr, 0);
+            sysbus_connect_irq(SYS_BUS_DEVICE(spi[i]), 0,
+                               qdev_get_gpio_in(intmatrix_dev, irq_source[i]));
+        }
+    }
+
     /* (Extmem) Cache realization */
     {
         if (blk) {
@@ -665,8 +947,11 @@ static void esp32s3_machine_init(MachineState *machine)
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->efuse), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_EFUSE_BASE, mr, 0);
         sysbus_connect_irq(SYS_BUS_DEVICE(&ss->efuse), 0,
-                       qdev_get_gpio_in(intmatrix_dev, ETS_EFUSE_INTR_SOURCE));
+                        qdev_get_gpio_in(intmatrix_dev, ETS_EFUSE_INTR_SOURCE));
     }
+
+    /* Wi-Fi uses its own NIC model and the S3 MAC interrupt source. */
+    esp32s3_init_wifi(ss);
 
     /* System clock realization */
     {
@@ -824,7 +1109,6 @@ static void esp32s3_machine_init(MachineState *machine)
     }
 
     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
-    esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
 
     /* Need MMU initialized prior to ELF loading,
      * so that ELF gets loaded into virtual addresses
