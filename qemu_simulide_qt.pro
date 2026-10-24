@@ -24,7 +24,5 @@ SUBDIRS += \
     libs/qemu-xtensa-softmmu \
     app-xtensa \
     libs/qemu-riscv32-softmmu \
-    app-riscv32 \
-    libs/qemu-riscv64-softmmu \
-    app-riscv64
+    app-riscv32
 
