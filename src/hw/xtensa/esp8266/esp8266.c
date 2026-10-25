@@ -316,6 +316,10 @@ static void esp8266_machine_init(MachineState *machine)
     DeviceState *gpio = qdev_new(TYPE_ESP8266_GPIO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     memory_region_add_subregion(get_system_memory(), ESP8266_GPIO_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));
+    /* GPIO interrupt output is extint 4 (ETS_GPIO_INUM). Input-change
+     * detection and the pin-config registers are still TODO. */
+    sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0,
+                       xtensa_get_extints(&ms->cpu->env)[4]);
     ms->gpio = gpio;
 
     /* SPI flash controller: register interface plus an AHB cache window at
@@ -332,8 +336,8 @@ static void esp8266_machine_init(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(frc), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(frc), 0, xtensa_get_extints(&ms->cpu->env)[7]);
     sysbus_connect_irq(SYS_BUS_DEVICE(frc), 1, xtensa_get_extints(&ms->cpu->env)[8]);
-    /* Priority 2 so the FRC wins over the SimulIDE bridge (priority 1),
-     * whose UART0 range (0x60000000..0x60000FFF) would otherwise shadow it */
+    /* UART0 occupies 0x60000000..0x600001e3 and does not overlap the FRC
+     * block at 0x60000600; the explicit priority is defensive only. */
     memory_region_add_subregion_overlap(get_system_memory(), ESP8266_FRC_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(frc), 0), 2);
 
     /* Peripheral windows touched by the ROM during initialization. */

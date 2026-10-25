@@ -2,7 +2,9 @@
  * ESP8266 GPIO emulation
  *
  * 17 pins (GPIO0-16). Register layout differs from the ESP32:
- * base 0x60000300, OUT/SET/CLEAR then ENABLE/SET/CLEAR.
+ * base 0x60000300, OUT/W1TS/W1TC then ENABLE/W1TS/W1TC.
+ * Interrupt status is at 0x1c and is set/cleared through the write-one
+ * registers at 0x20/0x24.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 or
@@ -23,16 +25,19 @@
 #define ESP8266_GPIO_MASK 0x1FFFF
 
 /* Register offsets relative to 0x60000300 */
-#define GPIO_OUT          0x00
-#define GPIO_OUT_SET      0x04
-#define GPIO_OUT_CLEAR    0x08
-#define GPIO_ENABLE       0x0C
-#define GPIO_ENABLE_SET   0x10
-#define GPIO_ENABLE_CLEAR 0x14
-#define GPIO_IN           0x18
-#define GPIO_STATUS       0x1C
-#define GPIO_STRAP        0x20
-#define GPIO_BRIDGE_BASE  0x300
+#define GPIO_OUT           0x00
+#define GPIO_OUT_W1TS      0x04
+#define GPIO_OUT_W1TC      0x08
+#define GPIO_ENABLE        0x0C
+#define GPIO_ENABLE_W1TS   0x10
+#define GPIO_ENABLE_W1TC   0x14
+#define GPIO_IN            0x18
+#define GPIO_STATUS        0x1C
+#define GPIO_STATUS_W1TS   0x20
+#define GPIO_STATUS_W1TC   0x24
+#define GPIO_BRIDGE_BASE   0x300
+
+#define ESP8266_GPIO_STATUS_MASK 0xFFFF
 
 static uint64_t esp8266_gpio_read(void *opaque, hwaddr addr, unsigned int size)
 {
@@ -47,8 +52,13 @@ static uint64_t esp8266_gpio_read(void *opaque, hwaddr addr, unsigned int size)
         r = gpioS->gpio_in;
         break;
     case GPIO_STATUS:   r = gpioS->gpio_status;   break;
-    case GPIO_STRAP:    r = gpioS->strap_mode;    break;
-    case 0x80:          r = gpioS->user_entry;
+    case GPIO_STATUS_W1TS:
+    case GPIO_STATUS_W1TC:
+        /* Write-one registers read as zero. */
+        break;
+    case 0x80:
+        /* QEMU-specific scratch used by the synthetic call-user ROM. */
+        r = gpioS->user_entry;
         break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "%s: unknown read addr=0x%"
@@ -70,11 +80,11 @@ static void esp8266_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         //printf("esp8266_gpio_write GPIO_OUT\n");
         writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
-    case GPIO_OUT_SET:
+    case GPIO_OUT_W1TS:
         gpioS->gpio_out |= val;
         writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
-    case GPIO_OUT_CLEAR:
+    case GPIO_OUT_W1TC:
         gpioS->gpio_out &= ~val;
         writeReg(GPIO_BRIDGE_BASE + GPIO_OUT, gpioS->gpio_out);
         break;
@@ -82,19 +92,22 @@ static void esp8266_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         gpioS->gpio_enable = val;
         writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
-    case GPIO_ENABLE_SET:
+    case GPIO_ENABLE_W1TS:
         gpioS->gpio_enable |= val;
         writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
-    case GPIO_ENABLE_CLEAR:
+    case GPIO_ENABLE_W1TC:
         gpioS->gpio_enable &= ~val;
         writeReg(GPIO_BRIDGE_BASE + GPIO_ENABLE, gpioS->gpio_enable);
         break;
     case GPIO_STATUS:
-        gpioS->gpio_status &= ~val;
+        /* STATUS is read-only; use W1TS/W1TC below. */
         break;
-    case GPIO_STRAP:
-        gpioS->strap_mode = val & 0x1F;
+    case GPIO_STATUS_W1TS:
+        gpioS->gpio_status |= val & ESP8266_GPIO_STATUS_MASK;
+        break;
+    case GPIO_STATUS_W1TC:
+        gpioS->gpio_status &= ~(val & ESP8266_GPIO_STATUS_MASK);
         break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "%s: unknown write addr=0x%"
@@ -109,18 +122,14 @@ static const MemoryRegionOps esp8266_gpio_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
-/* Reference QEMU: (0x3 << 16) | (0x7 << 29) = flash-boot + drive strength */
-#define ESP8266_GPIO_STRAP_BOOT_VALUE ((0x3 << 16) | (0x7 << 29))
-
 static void esp8266_gpio_reset(DeviceState *dev)
 {
     Esp8266GpioState *gpioS = ESP8266_GPIO(dev);
 
     gpioS->gpio_out    = 0;
     gpioS->gpio_enable = 0;
-    gpioS->gpio_in     = ESP8266_GPIO_STRAP_BOOT_VALUE;
+    gpioS->gpio_in     = 0;
     gpioS->gpio_status = 0;
-    gpioS->strap_mode  = ESP8266_STRAP_MODE_SPI_BOOT;
 }
 
 static void esp8266_gpio_init(Object *obj)
@@ -135,8 +144,6 @@ static void esp8266_gpio_init(Object *obj)
 }
 
 static Property esp8266_gpio_properties[] = {
-    DEFINE_PROP_UINT32("strap_mode", Esp8266GpioState, strap_mode,
-                       ESP8266_STRAP_MODE_SPI_BOOT),
     DEFINE_PROP_UINT32("user_entry", Esp8266GpioState, user_entry, 0),
     DEFINE_PROP_END_OF_LIST(),
 };

@@ -1,0 +1,5 @@
+<circuit version="2.0.0-" rev="261020" stepSize="1000000" stepsPS="1000000" NLsteps="100000" reaStep="1000000" animate="1" anicurr="0" ansi="0" width="1000" height="800" >
+
+<item itemtype="QemuDevice" CircId="Esp8266-1" mainComp="false" Show_id="false" Show_Val="false" Pos="0,0" rotation="0" hflip="1" vflip="1" label="Esp8266-1" idLabPos="-16,-24" labelrot="0" valLabPos="-16,20" valLabRot="0" Program="" />
+
+</circuit>
