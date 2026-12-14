@@ -1,11 +1,62 @@
-# Local build trees and generated artifacts
-/build/
-/build2/
+# Build trees (top-level and per-library, e.g. libs/*/build/, src/build/)
+build/
+build*/
+
+# qmake/make/ninja intermediate and output directories
+obj/
+**/obj/
+*.ninja
+build.ninja
+compile_commands.json
+config.log
+config.status
+
+# Generated qmake files
+Makefile
+Makefile.*
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+*.moc
+
+# Compiled objects, libraries and executables
+*.o
+*.lo
+*.la
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.res
+qemu-system-*
+qemu-img
+qemu-io
+qemu-nbd
+qemu-ga
+qemu-bridge-helper
+qemu-pr-helper
+qemu-storage-daemon
+qemu-keymap
+*.exe
+
+# Coverage data
+*.gcda
+*.gcno
+*.gcov
 
 # Qt Creator/qmake local state
 *.pro.user
+*.pro.user.*
 .qmake.stash
+.qtc_clangd/
 
 # Editor and OS metadata
 .DS_Store
 *.swp
+*~
