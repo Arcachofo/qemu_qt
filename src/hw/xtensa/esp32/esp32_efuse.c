@@ -219,7 +219,10 @@ static void esp32_efuse_update_irq(Esp32EfuseState *s)
 static void esp32_efuse_op_timer_start(Esp32EfuseState *s)
 {
     uint64_t ns_now = getQemu_ns();
-    uint64_t interval_ns = 100000000; /* 10 ms, make this depend on EFUSE_CLK register */
+    /* Short fixed busy window. The TRM only specifies the done-bit handshake
+     * (poll EFUSE_CMD until 0), not a read latency, so keep it small to avoid
+     * burning guest time in MMIO polling. Data is unchanged. */
+    uint64_t interval_ns = 1000; /* 1 us */
     timer_mod_anticipate_ns(&s->op_timer, ns_now + interval_ns);
 }
 
@@ -287,7 +290,7 @@ static void esp32_efuse_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_efuse_reset;
+    device_class_set_legacy_reset(dc, esp32_efuse_reset);
     dc->realize = esp32_efuse_realize;
     device_class_set_props(dc, esp32_efuse_properties);
 }

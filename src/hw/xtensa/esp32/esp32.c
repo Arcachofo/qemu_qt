@@ -88,20 +88,13 @@ static const struct MemmapEntry {
 #define ESP32_SOC_RESET_ALL       (ESP32_SOC_RESET_RTC | ESP32_SOC_RESET_DIG)
 
 
-void setInterrupt(void)
+void setInterrupt( uint64_t irqNumber, uint64_t irqLevel )
 {
     if( dispatchSimulideInterrupt() ) return;
-
-    uint8_t irqNumber = m_arena->irqNumber;
-    uint64_t irqLevel = m_arena->irqLevel;
-
-    m_arena->irqNumber = 0;
-    //m_arena->irqLevel  = 0;
 
     DeviceState* intmatrix_dev = DEVICE( &esp32SOC->intmatrix );
     qemu_irq irq = qdev_get_gpio_in( intmatrix_dev, irqNumber);
 
-    //printf("Qemu: setInterrupt %u %llu\n", (unsigned)irqNumber, (unsigned long long)irqLevel ); fflush( stdout );
     if( irq ) {
         switch( irqNumber ) {
         case ETS_UART0_INTR_SOURCE:
@@ -110,7 +103,7 @@ void setInterrupt(void)
         default: qemu_set_irq( irq, irqLevel );
         }
     }
-    else printf("Qemu: Interrupt Not found %i\n", irqNumber);
+    else qemu_log_mask(LOG_GUEST_ERROR, "ESP32: interrupt source %" PRIu64 " not found\n", irqNumber);
 }
 
 static void remove_cpu_watchpoints(XtensaCPU* xcs)
@@ -193,15 +186,16 @@ static void esp32_soc_reset(DeviceState *dev)
 
     if( s->requested_reset & ESP32_SOC_RESET_PERIPH )
     {
+        //printf("Qemu: ESP32_SOC_RESET_PERIPH\n" ); fflush(stdout );
         device_cold_reset( DEVICE( &s->dport    ) );
         device_cold_reset( DEVICE( &s->intmatrix) );
         device_cold_reset( DEVICE( &s->aes      ) );
         device_cold_reset( DEVICE( &s->rsa      ) );
         device_cold_reset( DEVICE( &s->gpio     ) );
 
-        for( int i=0; i<ESP32_UART_COUNT; ++i) device_cold_reset(DEVICE(&s->uart[i]));
-        for( int i=0; i<ESP32_FRC_COUNT; ++i) device_cold_reset(DEVICE(&s->frc_timer[i]));
-        for( int i=0; i<ESP32_TIMG_COUNT; ++i) device_cold_reset(DEVICE(&s->timg[i]));
+        for( int i=0; i<ESP32_UART_COUNT; ++i) device_cold_reset( DEVICE(&s->uart[i]));
+        for( int i=0; i<ESP32_FRC_COUNT;  ++i) device_cold_reset( DEVICE(&s->frc_timer[i]));
+        for( int i=0; i<ESP32_TIMG_COUNT; ++i) device_cold_reset( DEVICE(&s->timg[i]));
 
         s->timg[0].flash_boot_mode = flash_boot_mode;
 
@@ -248,11 +242,6 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
         xtensa_runstall(&s->cpu[n].env, stall);
 }
 
-uint32_t esp32_soc_get_apb_freq(void)
-{
-    /* ESP8266 and ESP32-S3 reuse this UART model without an ESP32 SoC. */
-    return esp32SOC ? esp32SOC->apb_clk_freq : 80000000;
-}
 uint32_t esp32_soc_get_cpu_freq(void) { return esp32SOC->cpu_clk_freq; }
 
 static void esp32_clk_update( void* opaque, int n, int level )
@@ -280,13 +269,9 @@ static void esp32_clk_update( void* opaque, int n, int level )
     clock_update_hz( s->cpu[0].clock, s->cpu_clk_freq );
     clock_update_hz( s->cpu[1].clock, s->cpu_clk_freq );
 
-    updtCpuFreqHz( s->cpu_clk_freq );
-
-    waitForSynch();
-    m_arena->regData = s->cpu_clk_freq;
-    m_arena->regAddr = s->apb_clk_freq;
-    m_arena->simuAction = SIM_FREQ;
-    m_arena->simuTime = getQemu_ps();
+    /* Updates simuGetApbFreq() and notifies APB observers (UARTs) before
+     * CPU frequency and SimulIDE are updated. */
+    updtSimuFreq( s->cpu_clk_freq, s->apb_clk_freq );
 
     //double ps_instr = (double)cpu_clk_freq/1000000;
     //ps_instr = 1000000/ps_instr;
@@ -560,8 +545,10 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
     memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
 
+    qdev_realize( DEVICE(&s->sens), &s->periph_bus, &error_abort );
+    esp32_soc_add_periph_device( sys_mem, &s->sens, DR_REG_SENS_BASE );
+
     esp32_soc_add_unimp_device( sys_mem, "esp32.rtcio"  , DR_REG_RTCIO_BASE   , 0x400  );
-    esp32_soc_add_unimp_device( sys_mem, "esp32.sens"   , DR_REG_SENS_BASE    , 0x400  );
     esp32_soc_add_unimp_device( sys_mem, "esp32.hinf"   , DR_REG_HINF_BASE    , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.slc"    , DR_REG_SLC_BASE     , 0x1000 );
     esp32_soc_add_unimp_device( sys_mem, "esp32.slchost", DR_REG_SLCHOST_BASE , 0x1000 );
@@ -645,6 +632,7 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "intmatrix"    , &s->intmatrix    , TYPE_ESP32_INTMATRIX );
     object_initialize_child( obj, "crosscore_int", &s->crosscore_int, TYPE_ESP32_CROSSCORE_INT );
     object_initialize_child( obj, "rtc_cntl"     , &s->rtc_cntl     , TYPE_ESP32_RTC_CNTL );
+    object_initialize_child( obj, "sens"         , &s->sens         , TYPE_ESP32_SENS );
 
     for( int i=0; i<ESP32_FRC_COUNT; ++i) {
         snprintf(name, sizeof(name), "frc%d", i);
@@ -758,9 +746,11 @@ static void esp32_machine_init_spi_flash( Esp32SocState *ss, BlockBackend* blk )
         case  4 * 1024 * 1024: flash_chip_model = "w25q32"; break;
         case  8 * 1024 * 1024: flash_chip_model = "w25q64"; break;
         case 16 * 1024 * 1024: flash_chip_model = "is25lp128"; break;
-        default: error_report("Error: only 2, 4, 8, 16 MB flash images are supported"); return;
+        default:
+            error_report("Error: only 2, 4, 8, 16 MB flash images are supported (got %" PRId64 " bytes)", image_size);
+            exit(1);
     }
-printf("Qemu: initializing SPI Flash '%s' %li MB\n", flash_chip_model, image_size/(1024*1024) );
+    printf("Qemu: initializing SPI Flash '%s' %" PRId64 " MB\n", flash_chip_model, image_size / (1024 * 1024));
     DeviceState *flash_dev = qdev_new( flash_chip_model );
 
     qdev_prop_set_drive( flash_dev, "drive", blk );
@@ -887,10 +877,10 @@ static void esp32_machine_init(MachineState *machine)
     BlockBackend* blk = NULL;
     DriveInfo *dinfo = drive_get( IF_MTD, 0, 0 );
     if( dinfo) {
-        qemu_log("Adding SPI flash device\n");
+        qemu_log_mask(LOG_ESP_INIT, "Adding SPI flash device\n");
         blk = blk_by_legacy_dinfo( dinfo );
     } else {
-        qemu_log("Not initializing SPI Flash\n");
+        qemu_log_mask(LOG_ESP_INIT, "Not initializing SPI Flash\n");
     }
 
     Esp32MachineState *ms = ESP32_MACHINE(machine);
@@ -926,7 +916,7 @@ static void esp32_machine_init(MachineState *machine)
     if( machine->firmware ) load_elf_filename = machine->firmware;
 
     if( machine->kernel_filename ) {
-        qemu_log("Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
+        qemu_log_mask(LOG_ESP_INIT, "Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
         load_elf_filename = machine->kernel_filename;
     }
 
@@ -1000,7 +990,7 @@ static ram_addr_t esp32_fixup_ram_size(ram_addr_t requested_size)
     else if( requested_size <= 2 * MiB ) size = 2 * MiB;
     else if( requested_size <= 4 * MiB ) size = 4 * MiB;
     else {                               size = 4 * MiB;
-        qemu_log("RAM size larger than 4 MB not supported\n");
+        qemu_log_mask(LOG_UNIMP, "RAM size larger than 4 MB not supported\n");
     }
     return size;
 }

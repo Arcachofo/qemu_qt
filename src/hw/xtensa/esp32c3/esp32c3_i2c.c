@@ -443,6 +443,15 @@ static void esp32c3_i2c_updt_frequency(ESP32C3I2CState *s)
     writeReg((s->iomem.addr & 0x000FFFFF) + A_ESP32C3_I2C_LOW_PERIOD, period_ns);
 }
 
+/* APB clock changed: recompute the SCL period when APB is the I2C source. */
+static void esp32c3_i2c_apb_changed(void *opaque, uint32_t apb_hz)
+{
+    ESP32C3I2CState *s = ESP32C3_I2C(opaque);
+
+    s->clock_hz = apb_hz;
+    esp32c3_i2c_updt_frequency(s);
+}
+
 static uint64_t esp32c3_i2c_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ESP32C3I2CState *s = ESP32C3_I2C(opaque);
@@ -577,15 +586,23 @@ static void esp32c3_i2c_init(Object *obj)
 
     fifo8_create(&s->tx_fifo, ESP32C3_I2C_FIFO_LENGTH);
     fifo8_create(&s->rx_fifo, ESP32C3_I2C_FIFO_LENGTH);
-    s->clock_hz = ESP32C3_I2C_APB_HZ;
+    s->clock_hz = simuGetApbFreq();
+    simuApbFreqRegister(esp32c3_i2c_apb_changed, s);
 
     timer_init_ns(&s->event_timer, QEMU_CLOCK_VIRTUAL, esp32c3_i2c_event, s);
+}
+
+static void esp32c3_i2c_finalize(Object *obj)
+{
+    ESP32C3I2CState *s = ESP32C3_I2C(obj);
+
+    simuApbFreqUnregister(esp32c3_i2c_apb_changed, s);
 }
 
 static void esp32c3_i2c_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    dc->legacy_reset = esp32c3_i2c_reset;
+    device_class_set_legacy_reset(dc, esp32c3_i2c_reset);
 }
 
 static const TypeInfo esp32c3_i2c_type_info = {
@@ -593,6 +610,7 @@ static const TypeInfo esp32c3_i2c_type_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ESP32C3I2CState),
     .instance_init = esp32c3_i2c_init,
+    .instance_finalize = esp32c3_i2c_finalize,
     .class_init = esp32c3_i2c_class_init,
 };
 

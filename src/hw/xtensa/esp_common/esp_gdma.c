@@ -1000,7 +1000,7 @@ static void esp_gdma_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp_gdma_reset;
+    device_class_set_legacy_reset(dc, esp_gdma_reset);
     dc->realize = esp_gdma_realize;
     device_class_set_props(dc, esp_gdma_properties);
 }

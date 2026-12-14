@@ -31,6 +31,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "net/net.h"
 #include "qemu/timer.h"
 #include "system/simuliface.h"
@@ -205,6 +206,30 @@ static void Esp32_WLAN_beacon_timer(void *opaque)
       } 
     }
     timer_mod(s->beacon_timer, getQemu_ns() + BEACON_TIME);
+}
+
+/* Send one beacon for every configured AP on the current channel. Called when
+ * the guest starts scanning a new channel, so each AP's beacon lands inside
+ * its dwell instead of depending on the free-running 100 ms beacon timer. */
+static void Esp32_WLAN_send_channel_beacons(EspWifiNetState *s)
+{
+    struct mac80211_frame *frame;
+
+    if (!ENABLE_BEACON || s->mode != Esp32_Mode_Station ||
+        s->ap_state == Esp32_WLAN__STATE_STA_ASSOCIATED) {
+        return;
+    }
+    load_configured_access_points();
+    for (int i = 0; i < nb_aps; i++) {
+        if (access_points[i].channel != s->channel) {
+            continue;
+        }
+        memcpy(s->ap_macaddr, access_points[i].mac_address, 6);
+        frame = Esp32_WLAN_create_beacon_frame(&access_points[i],
+                                               getQemu_ns() / 1000);
+        Esp32_WLAN_init_ap_frame(s, frame);
+        Esp32_WLAN_insert_frame(s, frame);
+    }
 }
 
 static void Esp32_WLAN_inject_timer(void *opaque)
@@ -565,6 +590,24 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
                size, size >= 14 ? buf[12] : 0, size >= 14 ? buf[13] : 0,
                s->channel, s->mode, s->ap_state);
     esp_wifi_trace_dhcp("NIC RX", buf, size);
+    qemu_log_mask(LOG_ESP_WIFI, "esp-wifi-net: NIC RX len=%zu ethertype=%02x%02x\n",
+                  size, size >= 14 ? buf[12] : 0, size >= 14 ? buf[13] : 0);
+    if (qemu_loglevel_mask(LOG_ESP_WIFI) && size >= 34 &&
+        buf[12] == 0x08 && buf[13] == 0x00) {
+        /* IPv4 summary: protocol, src/dst address, UDP/TCP ports. */
+        unsigned ihl = (buf[14] & 0x0f) * 4;
+        uint8_t proto = buf[23];
+        unsigned l4 = 14 + ihl;
+        unsigned sport = 0, dport = 0;
+        if (size >= l4 + 4) {
+            sport = (buf[l4] << 8) | buf[l4 + 1];
+            dport = (buf[l4 + 2] << 8) | buf[l4 + 3];
+        }
+        qemu_log_mask(LOG_ESP_WIFI, "esp-wifi-net: NIC RX ipv4 proto=%u "
+                      "src=%u.%u.%u.%u:%u dst=%u.%u.%u.%u:%u len=%zu\n",
+                      proto, buf[26], buf[27], buf[28], buf[29], sport,
+                      buf[30], buf[31], buf[32], buf[33], dport, size);
+    }
     /*
      * A 802.3 packet comes from the qemu network. The
      * access points turns it into a 802.11 frame and
@@ -728,6 +771,7 @@ static NetClientInfo net_info = {
 void esp_wifi_net_reset(EspWifiNetState *s) {
     load_configured_access_points();
     s->channel = 0;
+    s->probe_req_count = 0;
     s->ap_state = Esp32_WLAN__STATE_NOT_AUTHENTICATED;
     s->beacon_ap=0;
     s->mode = Esp32_Mode_Station;
@@ -871,6 +915,43 @@ void esp_wifi_net_handle_frame(EspWifiNetState *s, struct mac80211_frame *frame)
         infoprint(frame);
     }
     access_point_info *ap_info=0;
+
+    /* Only a station sends probe requests. The boot-time beacons of the
+     * default SoftAP+STA mode flip s->mode to SoftAP, and nothing flips it
+     * back after AT+CWMODE=1, so the AP lookup below was skipped. */
+    if (frame->frame_control.type == IEEE80211_TYPE_MGT &&
+        frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_PROBE_REQ &&
+        s->mode != Esp32_Mode_Station) {
+        s->mode = Esp32_Mode_Station;
+        qemu_log_mask(LOG_ESP_SCAN, "esp-wifi-net: mode -> station (guest probe request)\n");
+    }
+
+    /* The guest scans channels 1..13 in order and sends one probe request
+     * per channel, just before that channel is scanned. The probe request
+     * carries no channel information, so the scan channel is inferred from
+     * the probe sequence (probe k -> channel k, wrapping every 13). */
+    /* Once associated (or in DHCP) the station stays on the AP's channel.
+     * The SDK still sends background probe requests while connected; using
+     * them to infer a channel moved s->channel away from the AP and broke the
+     * data path (TCP segments were never acknowledged). */
+    if (frame->frame_control.type == IEEE80211_TYPE_MGT &&
+        frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_PROBE_REQ &&
+        s->ap_state != Esp32_WLAN__STATE_ASSOCIATED &&
+        s->ap_state != Esp32_WLAN__STATE_STA_ASSOCIATED &&
+        s->ap_state != Esp32_WLAN__STATE_STA_DHCP) {
+        int ch = (int)(s->probe_req_count % 13) + 1;
+        s->probe_req_count++;
+        if (s->channel != ch) {
+            qemu_log_mask(LOG_ESP_SCAN, "esp-wifi-net: t=%lld scan channel %d -> %d\n",
+                          (long long)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                          s->channel, ch);
+        }
+        s->channel = ch;
+        /* One probe request per dwell: send this channel's beacons on every
+         * probe, not only when the channel value changes. The first dwell
+         * after boot starts on channel 1 already, so it has no change. */
+        Esp32_WLAN_send_channel_beacons(s);
+    }
 
     if(s->mode == Esp32_Mode_Station){
         for(int i=0;i<nb_aps;i++)

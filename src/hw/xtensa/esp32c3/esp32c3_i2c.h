@@ -29,8 +29,6 @@
 #define ESP32C3_I2C_FIFO_LENGTH 32
 #define ESP32C3_I2C_CMD_COUNT 8
 
-/* Fixed APB clock, matching the other C3 models (see esp32c3_uart.c). */
-#define ESP32C3_I2C_APB_HZ 80000000U
 
 
 typedef struct ESP32C3I2CState {

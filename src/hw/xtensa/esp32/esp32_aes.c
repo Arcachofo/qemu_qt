@@ -110,7 +110,7 @@ static void esp32_aes_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_aes_reset;
+    device_class_set_legacy_reset(dc, esp32_aes_reset);
 }
 
 static const TypeInfo esp32_aes_info = {

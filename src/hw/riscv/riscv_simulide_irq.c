@@ -14,30 +14,12 @@
 #include "system/simuliface.h"
 #include "target/riscv/cpu.h"
 
-__attribute__((weak)) bool riscv_simulide_irq_dispatch(uint64_t irq_number,
-                                                       uint64_t irq_level)
+
+void setInterrupt( uint64_t irqNumber, uint64_t irqLevel )
 {
-    (void)irq_number;
-    (void)irq_level;
-    return false;
-}
-
-void setInterrupt(void)
-{
-    if (!m_arena || !m_arena->irqNumber) {
-        return;
-    }
-
-    if (riscv_simulide_irq_dispatch(m_arena->irqNumber, m_arena->irqLevel)) {
-        m_arena->irqNumber = 0;
-        return;
-    }
-
     CPUState *cs = qemu_get_cpu(0);
     if (cs) {
-        qemu_irq irq = qdev_get_gpio_in(DEVICE(cs), IRQ_M_EXT);
-        qemu_set_irq(irq, m_arena->irqLevel != 0);
+        qemu_irq irq = qdev_get_gpio_in( DEVICE(cs), IRQ_M_EXT );
+        qemu_set_irq( irq, irqLevel != 0 );
     }
-
-    m_arena->irqNumber = 0;
 }

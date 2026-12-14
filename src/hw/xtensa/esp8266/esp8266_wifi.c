@@ -22,6 +22,34 @@
 #include "hw/xtensa/esp8266/esp8266_wifi.h"
 #include "hw/xtensa/esp8266/esp8266.h"
 
+/* The WDEV/MAC interrupt line depends on the SDK build:
+ *  - NONOS SDK: wDev_ProcessFiq is attached to ETS interrupt 0 during wDev init
+ *    (ets_isr_attach(0, wDev_ProcessFiq, 0), call site 0x402361dd): extint 0.
+ *  - ESP-AT v2.2.2.0: wDev_ProcessFiq is called from the NMI path
+ *    (nmi_reentried, 0x40100d8e -> 0x40100dc1): extint 12 (core int 14, NMI).
+ * The firmware is identified by the lmacTxFrame prologue of ESP-AT. */
+#define ESP_AT_LMAC_TX_FN 0x401033a8
+static const uint8_t esp_at_lmac_tx_prologue[8] = {
+    0x12, 0xc1, 0xd0, 0xe2, 0x61, 0x08, 0x30, 0xe0 };
+
+/* Must not be called from the interrupt raise path: during ROM boot the
+ * image is not mapped yet and the read is rejected (and aborts the boot under
+ * -d guest_errors). Called from the first guest WDEV write instead. */
+static int esp8266_wdev_irq_index_detect(void)
+{
+    uint8_t code[sizeof(esp_at_lmac_tx_prologue)];
+
+    if (address_space_read(&address_space_memory, ESP_AT_LMAC_TX_FN,
+                           MEMTXATTRS_UNSPECIFIED, code,
+                           sizeof(code)) == MEMTX_OK &&
+        !memcmp(code, esp_at_lmac_tx_prologue, sizeof(code))) {
+        return 12;
+    }
+    return 0;
+}
+
+#define WDEV_IRQ(ms) xtensa_get_extints(&(ms)->cpu->env)[(ms)->wdev.irq_index]
+
 /* The ESP8266 Wi-Fi MAC/PHY control block is exposed through the WDEV
  * aperture.  Keep its register state separate from DPORT and the AHB SLC
  * (SDIO) block; the SLC is not the Wi-Fi MAC. */
@@ -48,9 +76,13 @@ static uint64_t esp8266_wdev_mac_ticks(Esp8266MachineState *ms)
 
 static void esp8266_cpu_irq_log(Esp8266MachineState *ms, const char *tag)
 {
-    CPUXtensaState *env = &ms->cpu->env;
+    CPUXtensaState *env;
 
-    qemu_log_mask(LOG_UNIMP, "esp8266-irq: %s PS=0x%08x INTENABLE=0x%08x "
+    if (!qemu_loglevel_mask(LOG_ESP_IRQ)) {
+        return;
+    }
+    env = &ms->cpu->env;
+    qemu_log_mask(LOG_ESP_IRQ, "esp8266-irq: %s PS=0x%08x INTENABLE=0x%08x "
                   "INTSET=0x%08x EXCM=%d INTLEVEL=%u\n", tag,
                   env->sregs[PS], env->sregs[INTENABLE], env->sregs[INTSET],
                   !!(env->sregs[PS] & PS_EXCM),
@@ -65,14 +97,14 @@ static void esp8266_wdev_mac_timer_cb(void *opaque)
     ms->wdev.reg[ESP8266_WDEV_MAC_TIMER1_CTRL / 4] &= ~BIT(31);
     ms->wdev.reg[ESP8266_WDEV_INT_STATUS / 4] |=
         ESP8266_WDEV_MAC_TIMER1_INT;
-    qemu_log_mask(LOG_UNIMP, "esp8266-wdev: MAC timer1 fired status=0x%08x "
+    qemu_log_mask(LOG_ESP_IRQ, "esp8266-wdev: MAC timer1 fired status=0x%08x "
                   "irq_active=%d\n",
                   ms->wdev.reg[ESP8266_WDEV_INT_STATUS / 4],
                   ms->wdev.mac_irq_active);
     esp8266_cpu_irq_log(ms, "timer1");
     if (!ms->wdev.mac_irq_active) {
         ms->wdev.mac_irq_active = true;
-        qemu_irq_raise(ms->cpu->env.irq_inputs[0]);
+        qemu_irq_raise(WDEV_IRQ(ms));
     }
 }
 
@@ -118,7 +150,7 @@ static uint64_t esp8266_wdev_read(void *opaque, hwaddr addr, unsigned size)
 
     uint32_t count = ++ms->wdev.access_count[reg_addr / 4];
     if (count <= 4 || (count & (count - 1)) == 0) {
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_MMIO,
                       "esp8266-wdev: read addr=0x%04" HWADDR_PRIx
                       " size=%u value=0x%08x count=%u\n",
                       addr, size, value, count);
@@ -158,9 +190,19 @@ static uint64_t esp8266_wdev_read(void *opaque, hwaddr addr, unsigned size)
 #define ESP8266_WIFI_RX_STATUS      BIT(8)
 #define ESP8266_WIFI_TX_START_STATUS BIT(18)
 #define ESP8266_WIFI_TX_STATUS      BIT(19)
-/* EXPERIMENT: 1 = suppress the speculative TX-success event (bit 19). */
-#define ESP8266_EXP_NO_TX_SUCCESS 0
 #define ESP8266_WIFI_RX_HDR_SIZE    12
+/* Upper bound on RX descriptors used by one frame (DMA chain length). */
+#define ESP8266_WIFI_RX_CHAIN_MAX   8
+#define ESP8266_AT_SCAN_COUNT       0x3ffeb458
+#define ESP8266_AT_WIFI_STATE       0x3ffeae0c
+#define ESP8266_AT_SCAN_LIST_OFF    224
+#define ESP8266_AT_BSS_NEXT_OFF     0
+#define ESP8266_AT_BSS_BSSID_OFF    4
+#define ESP8266_AT_BSS_SSID_OFF     10
+#define ESP8266_AT_BSS_SSID_LEN_OFF 42
+#define ESP8266_AT_BSS_CHANNEL_OFF  43
+#define ESP8266_AT_BSS_RSSI_OFF     44
+#define ESP8266_AT_SCAN_LOG_MAX     16
 #define ESP8266_LMAC_FLAG_OFF       17
 #define ESP8266_WIFI_TX_DELAY_NS    10000000
 #define ESP8266_WIFI_TX_START_GAP_NS 1000000
@@ -180,6 +222,99 @@ static uint32_t esp8266_wifi_ld32(hwaddr addr)
     return le32_to_cpu(v);
 }
 
+static bool esp8266_wifi_scan_read(hwaddr addr, void *buf, size_t size)
+{
+    return address_space_read(&address_space_memory, addr,
+                              MEMTXATTRS_UNSPECIFIED, buf, size) == MEMTX_OK;
+}
+
+/* ESP-AT v2.2.2.0 net80211 scan-result layout, verified from esp-at.map and
+ * esp-at.elf. The table is a linked list of BSS nodes; scannum is the API's
+ * result count. Keep this diagnostic disabled for other firmware layouts. */
+static void esp8266_wifi_log_scan_table(Esp8266WifiState *s,
+                                        const char *reason)
+{
+    uint16_t count_le, count;
+    uint32_t head;
+    uint32_t seen[ESP8266_AT_SCAN_LOG_MAX];
+    unsigned nseen = 0;
+
+    if (!s->esp_at_scan_layout || !qemu_loglevel_mask(LOG_ESP_SCAN)) {
+        return;
+    }
+    if (!esp8266_wifi_scan_read(ESP8266_AT_SCAN_COUNT, &count_le,
+                                sizeof(count_le))) {
+        return;
+    }
+    count = le16_to_cpu(count_le);
+    head = esp8266_wifi_ld32(ESP8266_AT_WIFI_STATE +
+                             ESP8266_AT_SCAN_LIST_OFF);
+    qemu_log_mask(LOG_ESP_SCAN,
+                  "esp8266-wifi: t=%lld scan-table reason=%s count=%u head=0x%08x\n",
+                  (long long)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                  reason, count, head);
+
+    while (head && nseen < ESP8266_AT_SCAN_LOG_MAX) {
+        uint8_t bssid[6], ssid_len, channel, rssi_raw;
+        char ssid[33];
+        bool repeated = false;
+
+        if (head < 0x3ffe8000 || head >= 0x40000000) {
+            qemu_log_mask(LOG_ESP_SCAN,
+                          "esp8266-wifi: scan-table invalid-node=0x%08x\n",
+                          head);
+            break;
+        }
+        for (unsigned i = 0; i < nseen; i++) {
+            if (seen[i] == head) {
+                repeated = true;
+                break;
+            }
+        }
+        if (repeated) {
+            qemu_log_mask(LOG_ESP_SCAN,
+                          "esp8266-wifi: scan-table cycle node=0x%08x\n",
+                          head);
+            break;
+        }
+        seen[nseen++] = head;
+        if (!esp8266_wifi_scan_read(head + ESP8266_AT_BSS_BSSID_OFF,
+                                    bssid, sizeof(bssid)) ||
+            !esp8266_wifi_scan_read(head + ESP8266_AT_BSS_SSID_LEN_OFF,
+                                    &ssid_len, sizeof(ssid_len)) ||
+            !esp8266_wifi_scan_read(head + ESP8266_AT_BSS_CHANNEL_OFF,
+                                    &channel, sizeof(channel)) ||
+            !esp8266_wifi_scan_read(head + ESP8266_AT_BSS_RSSI_OFF,
+                                    &rssi_raw, sizeof(rssi_raw)) ||
+            !esp8266_wifi_scan_read(head + ESP8266_AT_BSS_SSID_OFF, ssid,
+                                    MIN((size_t)ssid_len, sizeof(ssid) - 1))) {
+            qemu_log_mask(LOG_ESP_SCAN,
+                          "esp8266-wifi: scan-table unreadable node=0x%08x\n",
+                          head);
+            break;
+        }
+        ssid[MIN((size_t)ssid_len, sizeof(ssid) - 1)] = '\0';
+        for (size_t i = 0; ssid[i]; i++) {
+            if (!g_ascii_isprint(ssid[i])) {
+                ssid[i] = '.';
+            }
+        }
+        qemu_log_mask(LOG_ESP_SCAN,
+                      "esp8266-wifi: scan-table[%u] node=0x%08x "
+                      "bssid=%02x:%02x:%02x:%02x:%02x:%02x channel=%u "
+                      "rssi=%d ssid=\"%s\"\n",
+                      nseen - 1, head, bssid[0], bssid[1], bssid[2],
+                      bssid[3], bssid[4], bssid[5], channel,
+                      (int8_t)rssi_raw, ssid);
+        head = esp8266_wifi_ld32(head + ESP8266_AT_BSS_NEXT_OFF);
+    }
+    if (head) {
+        qemu_log_mask(LOG_ESP_SCAN,
+                      "esp8266-wifi: scan-table truncated after %u nodes\n",
+                      nseen);
+    }
+}
+
 static void esp8266_wifi_st32(hwaddr addr, uint32_t v)
 {
     v = cpu_to_le32(v);
@@ -190,14 +325,14 @@ static void esp8266_wifi_st32(hwaddr addr, uint32_t v)
 static void esp8266_wifi_raise_status(Esp8266MachineState *ms, uint32_t bits)
 {
     ms->wdev.reg[ESP8266_WDEV_INT_STATUS / 4] |= bits;
-    qemu_log_mask(LOG_UNIMP, "esp8266-wdev: raise status bits=0x%08x "
+    qemu_log_mask(LOG_ESP_IRQ, "esp8266-wdev: raise status bits=0x%08x "
                   "status=0x%08x irq_active=%d\n", bits,
                   ms->wdev.reg[ESP8266_WDEV_INT_STATUS / 4],
                   ms->wdev.mac_irq_active);
     esp8266_cpu_irq_log(ms, "raise");
     if (!ms->wdev.mac_irq_active) {
         ms->wdev.mac_irq_active = true;
-        qemu_irq_raise(ms->cpu->env.irq_inputs[0]);
+        qemu_irq_raise(WDEV_IRQ(ms));
     }
 }
 
@@ -206,9 +341,14 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
 {
     Esp8266WifiState *s = ESP8266_WIFI(opaque);
     Esp8266MachineState *ms = s->ms;
-    uint32_t start, node, next;
-    uint32_t w0, buf, capacity, total;
+    uint32_t start, node;
+    uint32_t total, have;
     uint32_t rx_ctrl[ESP8266_WIFI_RX_HDR_SIZE / 4];
+    struct {
+        uint32_t node, w0, buf, cap, next;
+    } chain[ESP8266_WIFI_RX_CHAIN_MAX];
+    unsigned nchain = 0;
+    bool ok = true;
 
     /* Resume at the MAC's own DMA position; only re-seed from the
      * guest-programmed mailbox 0x08 after a dead end (recycled free list). */
@@ -222,7 +362,7 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
         node = ms->wdev.reg[ESP8266_WIFI_RX_HEAD_REG / 4];
         if (node == start || !(esp8266_wifi_ld32(node) & BIT(31))) {
             s->rx_pos = 0;
-            qemu_log_mask(LOG_UNIMP, "esp8266-wifi: RX drop, no free node "
+            qemu_log_mask(LOG_GUEST_ERROR, "esp8266-wifi: RX drop, no free node "
                           "(type=%u subtype=%u len=%d) pos=0x%08x head=0x%08x\n",
                           frame->frame_control.type,
                           frame->frame_control.sub_type, length, start,
@@ -231,21 +371,53 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
         }
     }
 
-    /* Capture the chain successor before touching the node: the ISR unlinks
-     * the completed node (wDev_FetchRxLink zeros [node+8]). */
-    next = esp8266_wifi_ld32(node + 8);
-
-    w0 = esp8266_wifi_ld32(node);
-    buf = esp8266_wifi_ld32(node + 4);
-    capacity = w0 & 0xfff;
+    /* Gather the descriptor chain before writing anything, so a frame that
+     * does not fit leaves every node untouched. Each node's successor is
+     * captured here because the ISR unlinks completed nodes
+     * (wDev_FetchRxLink zeros [node+8]). */
     total = ESP8266_WIFI_RX_HDR_SIZE + length;
-    if (!buf || total > capacity) {
+    have = 0;
+    {
+        uint32_t cur = node;
+
+        while (true) {
+            if (nchain == ESP8266_WIFI_RX_CHAIN_MAX) {
+                ok = false;
+                break;
+            }
+            chain[nchain].node = cur;
+            chain[nchain].w0 = esp8266_wifi_ld32(cur);
+            chain[nchain].buf = esp8266_wifi_ld32(cur + 4);
+            chain[nchain].next = esp8266_wifi_ld32(cur + 8);
+            chain[nchain].cap = chain[nchain].w0 & 0xfff;
+            if (!chain[nchain].buf || !chain[nchain].cap) {
+                ok = false;
+                break;
+            }
+            have += chain[nchain].cap;
+            nchain++;
+            if (have >= total) {
+                break;
+            }
+            /* Continuation nodes must also be owned by the MAC. */
+            cur = chain[nchain - 1].next;
+            if (!cur || !(esp8266_wifi_ld32(cur) & BIT(31))) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (!ok) {
         /* The SDK can replace/recycle its RX descriptor chain after the
          * current link reaches a short sentinel descriptor. Re-sync from
          * mailbox 0x08 on the next packet instead of pinning rx_pos there. */
         s->rx_pos = 0;
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: RX drop, node=0x%08x buf=0x%08x "
-                      "capacity=%u needed=%u\n", node, buf, capacity, total);
+        qemu_log_mask(LOG_GUEST_ERROR, "esp8266-wifi: RX drop, node=0x%08x "
+                      "buf=0x%08x capacity=%u needed=%u nodes=%u "
+                      "(type=%u subtype=%u len=%d)\n",
+                      node, chain[0].buf, have, total, nchain,
+                      frame->frame_control.type,
+                      frame->frame_control.sub_type, length);
         return false;
     }
 
@@ -283,7 +455,10 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
 
     /* Synthetic management frames use the 1 Mbps legacy rate. RxControl
      * sig_mode=0 denotes a legacy frame; one denotes 802.11n/HT. */
-    rx_ctrl[0] = (uint8_t)signal_strength |
+    /* The SDK adds 3 to this byte (0x402c0ffb) and then subtracts 96 when it
+     * builds the scan RSSI (scan_parse_beacon). Encode dBm + 93 so the
+     * reported RSSI equals signal_strength. */
+    rx_ctrl[0] = (uint8_t)(signal_strength + 93) |
                  ((frame->destination_address[0] & 1) << 12) |
                  ((length & 0xfff) << 16) | match;
     rx_ctrl[1] = 0;
@@ -292,7 +467,7 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
         frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP) {
         const uint8_t *wire = (const uint8_t *)frame;
 
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: probe-response RX ctrl="
+        qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: probe-response RX ctrl="
                       "%08x:%08x:%08x DA=%02x:%02x:%02x:%02x:%02x:%02x "
                       "BSSID=%02x:%02x:%02x:%02x:%02x:%02x\n",
                       rx_ctrl[0], rx_ctrl[1], rx_ctrl[2],
@@ -305,7 +480,7 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
                       frame->bssid_address[0], frame->bssid_address[1],
                       frame->bssid_address[2], frame->bssid_address[3],
                       frame->bssid_address[4], frame->bssid_address[5]);
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_WIFI,
                       "esp8266-wifi: probe-response raw="
                       "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
                       "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
@@ -321,25 +496,70 @@ static bool esp8266_wifi_receive_frame(void *opaque, mac80211_frame *frame,
                       wire[37], wire[38], wire[39], wire[40], wire[41],
                       wire[42], wire[43]);
     }
-    address_space_write(&address_space_memory, buf, MEMTXATTRS_UNSPECIFIED,
-                        rx_ctrl, sizeof(rx_ctrl));
-    address_space_write(&address_space_memory, buf + ESP8266_WIFI_RX_HDR_SIZE,
-                        MEMTXATTRS_UNSPECIFIED, frame, length);
+    if (frame->frame_control.type == IEEE80211_TYPE_MGT &&
+        (frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP ||
+         frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_BEACON)) {
+        esp8266_wifi_log_scan_table(
+            s, frame->frame_control.sub_type ==
+               IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP ?
+               "before-probe-response" : "before-beacon");
+    }
+    /* Stream the RxControl header followed by the 802.11 frame across the
+     * chain. Only the first node carries the header; each node is filled to
+     * its size, and the last node holds the remainder. */
+    {
+        uint32_t sent = 0;
 
-    /* Hand the node back to software: offset=0, length=total, eof=1,
-     * owner=0; size bits are preserved. */
-    w0 = (w0 & 0xfff) | ((total & 0xfff) << 12) | BIT(30);
-    esp8266_wifi_st32(node, w0);
-    /* Advance the DMA position (matches wDev_FetchRxLink's [head+8]). */
-    s->rx_pos = next;
-    /* Flag arrival to wDev_ProcessFiq's completion-queue head. */
-    ms->wdev.reg[ESP8266_WIFI_RX_DONE_REG / 4] = node;
+        for (unsigned i = 0; i < nchain; i++) {
+            uint32_t n = chain[i].cap < total - sent ?
+                         chain[i].cap : total - sent;
+            uint32_t done = 0;
 
-    qemu_log_mask(LOG_UNIMP, "esp8266-wifi: RX node=0x%08x buf=0x%08x "
-                  "type=%u subtype=%u len=%d rssi=%d channel=%d next=0x%08x\n",
-                  node, buf, frame->frame_control.type,
+            if (sent < ESP8266_WIFI_RX_HDR_SIZE) {
+                uint32_t h = ESP8266_WIFI_RX_HDR_SIZE - sent;
+
+                if (h > n) {
+                    h = n;
+                }
+                address_space_write(&address_space_memory, chain[i].buf,
+                                    MEMTXATTRS_UNSPECIFIED,
+                                    (const uint8_t *)rx_ctrl + sent, h);
+                done = h;
+            }
+            if (done < n) {
+                address_space_write(&address_space_memory,
+                                    chain[i].buf + done,
+                                    MEMTXATTRS_UNSPECIFIED,
+                                    (const uint8_t *)frame +
+                                    (sent + done - ESP8266_WIFI_RX_HDR_SIZE),
+                                    n - done);
+            }
+
+            /* Hand the node back to software: offset=0, length=bytes in
+             * this node, eof only on the last node, owner=0; size bits are
+             * preserved. */
+            uint32_t w0 = (chain[i].w0 & 0xfff) | ((n & 0xfff) << 12);
+            if (i + 1 == nchain) {
+                w0 |= BIT(30);
+            }
+            esp8266_wifi_st32(chain[i].node, w0);
+            sent += n;
+        }
+    }
+    /* Advance the DMA position past the chain (matches wDev_FetchRxLink's
+     * [head+8] for the final node). */
+    s->rx_pos = chain[nchain - 1].next;
+    /* Flag arrival to wDev_ProcessFiq's completion-queue head. The completed
+     * node is the eof node (last of the chain). */
+    ms->wdev.reg[ESP8266_WIFI_RX_DONE_REG / 4] = chain[nchain - 1].node;
+
+    qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: t=%lld RX node=0x%08x buf=0x%08x "
+                  "nodes=%u type=%u subtype=%u len=%d rssi=%d channel=%d "
+                  "next=0x%08x\n",
+                  (long long)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                  node, chain[0].buf, nchain, frame->frame_control.type,
                   frame->frame_control.sub_type, length, signal_strength,
-                  s->net.channel, next);
+                  s->net.channel, s->rx_pos);
     esp8266_wifi_raise_status(ms, ESP8266_WIFI_RX_STATUS);
     return true;
 }
@@ -355,12 +575,6 @@ static void esp8266_wifi_tx_done_timer(void *opaque)
     uint8_t queue_state = 0;
     uint8_t done = 2;
     uint32_t active_tx = 0;
-
-    if (ESP8266_EXP_NO_TX_SUCCESS) {
-        s->tx_entry = 0;
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: EXPERIMENT TX-success suppressed\n");
-        return;
-    }
 
     /* A hardware-success completion changes the LMAC queue entry state to 2.
      * For TX status bit 19, wDev_ProcessFiq reads the active AC index from
@@ -379,7 +593,7 @@ static void esp8266_wifi_tx_done_timer(void *opaque)
                 desc_word = esp8266_wifi_ld32(desc_ptr);
             }
         }
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: TX-success precond "
+        qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: TX-success precond "
                       "active_ac=%u p40=0x%08x p36=0x%08x desc=0x%08x\n",
                       active_ac, esf_ptr, desc_ptr, desc_word);
     }
@@ -394,7 +608,7 @@ static void esp8266_wifi_tx_done_timer(void *opaque)
         address_space_write(&address_space_memory,
                             s->tx_entry + ESP8266_LMAC_FLAG_OFF,
                             MEMTXATTRS_UNSPECIFIED, &done, sizeof(done));
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_WIFI,
                       "esp8266-wifi: TX complete entry=0x%08x state=%u->2 active=0x%08x status=0x%08x\n",
                       s->tx_entry, queue_state, active_tx,
                       (uint32_t)ESP8266_WIFI_TX_STATUS);
@@ -446,11 +660,64 @@ static const EspWifiNetOps esp8266_wifi_net_ops = {
 #define ESP8266_LMAC_ENTRY_SIZE   36
 #define ESP8266_LMAC_MAX_QUEUES   32
 #define ESP8266_LMAC_AC_OFF       4
-#define ESP8266_ESF_DATA_OFF      0x10
-#define ESP8266_ESF_LEN_OFF       0x14   /* u16 header length, u16 body length */
 /* TX queue descriptor word: bits 0-11 hold the frame length, bits 12-15
  * carry descriptor flags/metadata (e.g. 0xb000 on authentication frames). */
 #define ESP8266_TX_DESC_LEN_MASK  0x00000fff
+
+/* Fixed-address fingerprints for known SDK builds. Each entry locates
+ * lmacTxFrame by its link address, checks the first bytes of its prologue,
+ * and reads the LMAC table pointer from the literal the function loads it
+ * from (l32r a12). Used before the byte-signature search below.
+ *
+ * ESP-AT v2.2.2.0 (resources/ESP-WROOM-02-AT-V2.2.2.0, esp-at.elf):
+ *   lmacTxFrame = 0x401033a8, literal = 0x40102f68 -> table 0x3ffebd28. */
+typedef struct Esp8266LmacFingerprint {
+    const char *name;
+    uint32_t fn_addr;
+    uint32_t literal_addr;
+    uint8_t prologue[8];
+    uint32_t esf_data_off;  /* ESF: frame buffer pointer */
+    uint32_t esf_len_off;   /* ESF: u16 hdr_len, u16 body_len */
+} Esp8266LmacFingerprint;
+
+static const Esp8266LmacFingerprint esp8266_lmac_fixed[] = {
+    /* ESF layout observed in the live ESF of this build: +0x0c holds the
+     * frame pointer, +0x18 holds hdr=0x18, body=0x28 (64 bytes total). */
+    { "ESP-AT v2.2.2.0", 0x401033a8, 0x40102f68,
+      { 0x12, 0xc1, 0xd0, 0xe2, 0x61, 0x08, 0x30, 0xe0 },
+      0x0c, 0x18 },
+};
+
+static bool esp8266_lmac_find_fixed(Esp8266WifiState *s)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(esp8266_lmac_fixed); i++) {
+        const Esp8266LmacFingerprint *fp = &esp8266_lmac_fixed[i];
+        uint8_t code[sizeof(fp->prologue)];
+        uint32_t table;
+
+        if (address_space_read(&address_space_memory, fp->fn_addr,
+                               MEMTXATTRS_UNSPECIFIED, code,
+                               sizeof(code)) != MEMTX_OK ||
+            memcmp(code, fp->prologue, sizeof(code))) {
+            continue;
+        }
+        table = esp8266_wifi_ld32(fp->literal_addr);
+        /* The LMAC table is a static object in SDK .bss (SRAM). */
+        if (table < 0x3ffe8000 || table >= 0x40000000) {
+            continue;
+        }
+        s->lmac_table = table;
+        s->esf_data_off = fp->esf_data_off;
+        s->esf_len_off = fp->esf_len_off;
+        s->esp_at_scan_layout = true;
+        qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: lmac TX table at 0x%08x "
+                      "(fixed fingerprint: %s)\n", table, fp->name);
+        return true;
+    }
+    return false;
+}
 
 static bool esp8266_lmac_find_table(Esp8266WifiState *s)
 {
@@ -458,9 +725,14 @@ static bool esp8266_lmac_find_table(Esp8266WifiState *s)
     static const uint8_t tail[9] = { 0x30, 0xc3, 0xb0, 0x00, 0xcc, 0xa0,
                                      0x02, 0x0c, 0x11 };
     const uint32_t base = 0x40100000, size = 0x20000;
-    g_autofree uint8_t *buf = g_malloc(size);
+    g_autofree uint8_t *buf = NULL;
     uint32_t off, hits = 0, table = 0;
 
+    if (esp8266_lmac_find_fixed(s)) {
+        return true;
+    }
+
+    buf = g_malloc(size);
     if (address_space_read(&address_space_memory, base,
                            MEMTXATTRS_UNSPECIFIED, buf, size) != MEMTX_OK) {
         return false;
@@ -486,12 +758,14 @@ static bool esp8266_lmac_find_table(Esp8266WifiState *s)
         hits++;
     }
     if (hits != 1) {
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: lmacTxFrame signature hits=%u\n",
+        qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: lmacTxFrame signature hits=%u\n",
                       hits);
         return false;
     }
     s->lmac_table = table;
-    qemu_log_mask(LOG_UNIMP, "esp8266-wifi: lmac TX table at 0x%08x\n", table);
+    s->esf_data_off = 0x10;   /* NONOS 2.2.x layout */
+    s->esf_len_off = 0x14;
+    qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: lmac TX table at 0x%08x\n", table);
     return true;
 }
 
@@ -505,10 +779,10 @@ static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
     uint16_t hdr_len, body_len;
 
     esf = esp8266_wifi_ld32(entry);
-    frame_addr = esp8266_wifi_ld32(esf + ESP8266_ESF_DATA_OFF);
-    address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF,
+    frame_addr = esp8266_wifi_ld32(esf + s->esf_data_off);
+    address_space_read(&address_space_memory, esf + s->esf_len_off,
                        MEMTXATTRS_UNSPECIFIED, &hdr_len, 2);
-    address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF + 2,
+    address_space_read(&address_space_memory, esf + s->esf_len_off + 2,
                        MEMTXATTRS_UNSPECIFIED, &body_len, 2);
     hdr_len = le16_to_cpu(hdr_len);
     body_len = le16_to_cpu(body_len);
@@ -518,7 +792,7 @@ static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
         frame_addr < 0x3ffe8000 || frame_addr >= 0x40000000 ||
         len != expected_len || len < IEEE80211_HEADER_SIZE ||
         len > IEEE80211_HEADER_SIZE + 2316) {
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: rejected queued frame "
+        qemu_log_mask(LOG_GUEST_ERROR, "esp8266-wifi: rejected queued frame "
                       "entry=0x%08x esf=0x%08x frame=0x%08x len=%u expected=%u\n",
                       entry, esf, frame_addr, len, expected_len);
         return;
@@ -528,7 +802,7 @@ static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
                        MEMTXATTRS_UNSPECIFIED, frame, len);
     frame->frame_length = len;
     frame->next_frame = NULL;
-    qemu_log_mask(LOG_UNIMP,
+    qemu_log_mask(LOG_ESP_WIFI,
                   "esp8266-wifi: guest TX type=%u subtype=%u len=%u DA=%02x:%02x:%02x:%02x:%02x:%02x\n",
                   frame->frame_control.type, frame->frame_control.sub_type,
                   len, frame->destination_address[0],
@@ -537,6 +811,10 @@ static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
                   frame->destination_address[3],
                   frame->destination_address[4],
                   frame->destination_address[5]);
+    if (frame->frame_control.type == IEEE80211_TYPE_MGT &&
+        frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_PROBE_REQ) {
+        esp8266_wifi_log_scan_table(s, "probe-request-channel-transition");
+    }
     s->tx_entry = entry;
     s->tx_ac = ac;
     /* lmacIsActive() gates lmacProcessTxSuccess(). In this SDK image its
@@ -553,7 +831,7 @@ static void esp8266_wifi_start_queued_frame(Esp8266WifiState *s,
      * transitions the LMAC entry from queued to in-flight and installs
      * the active exchange context needed by the later success event. */
     s->ms->wdev.reg[0x0c84 / 4] = (ac & 0xf) << 12;
-    qemu_log_mask(LOG_UNIMP,
+    qemu_log_mask(LOG_ESP_WIFI,
                   "esp8266-wifi: TX start ac=%u lmac_state=%u->%u status=0x%08x\n",
                   ac, lmac_state, lmac_state >= 8 ? active_state : lmac_state,
                   (uint32_t)ESP8266_WIFI_TX_START_STATUS);
@@ -613,10 +891,10 @@ static bool esp8266_wifi_send_queued_frame(Esp8266WifiState *s, unsigned ac,
             continue;
         }
         esf = esp8266_wifi_ld32(entry);
-        frame_addr = esp8266_wifi_ld32(esf + ESP8266_ESF_DATA_OFF);
-        address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF,
+        frame_addr = esp8266_wifi_ld32(esf + s->esf_data_off);
+        address_space_read(&address_space_memory, esf + s->esf_len_off,
                            MEMTXATTRS_UNSPECIFIED, &hdr_len, 2);
-        address_space_read(&address_space_memory, esf + ESP8266_ESF_LEN_OFF + 2,
+        address_space_read(&address_space_memory, esf + s->esf_len_off + 2,
                            MEMTXATTRS_UNSPECIFIED, &body_len, 2);
         hdr_len = le16_to_cpu(hdr_len);
         body_len = le16_to_cpu(body_len);
@@ -626,13 +904,13 @@ static bool esp8266_wifi_send_queued_frame(Esp8266WifiState *s, unsigned ac,
             frame_addr < 0x3ffe8000 || frame_addr >= 0x40000000 ||
             len != expected_len || len < IEEE80211_HEADER_SIZE ||
             len > IEEE80211_HEADER_SIZE + 2316) {
-            qemu_log_mask(LOG_UNIMP, "esp8266-wifi: rejected queued frame "
+            qemu_log_mask(LOG_GUEST_ERROR, "esp8266-wifi: rejected queued frame "
                           "q=%u esf=0x%08x frame=0x%08x len=%u expected=%u\n",
                           q, esf, frame_addr, len, expected_len);
             continue;
         }
         if (s->tx_pending_count >= ESP8266_WIFI_TX_PENDING_MAX) {
-            qemu_log_mask(LOG_UNIMP, "esp8266-wifi: TX pending queue full\n");
+            qemu_log_mask(LOG_GUEST_ERROR, "esp8266-wifi: TX pending queue full\n");
             return false;
         }
         idx = (s->tx_pending_head + s->tx_pending_count) %
@@ -667,19 +945,21 @@ static void esp8266_wifi_txq_write(Esp8266MachineState *ms, hwaddr reg,
     if (ms->wifi &&
         esp8266_wifi_send_queued_frame(ms->wifi, ac,
             ms->wdev.reg[(0x0d00 + ctrl_reg[ac] + 4) / 4])) {
-        qemu_log_mask(LOG_UNIMP, "esp8266-wifi: TX kick ac=%u ctrl=0x%08x "
+        qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: TX kick ac=%u ctrl=0x%08x "
                       "desc_code=%u forwarded\n", ac, ctrl, desc_code);
         return;
     }
-    qemu_log_mask(LOG_UNIMP, "esp8266-wifi: TX kick ac=%u ctrl=0x%08x "
+    qemu_log_mask(LOG_ESP_WIFI, "esp8266-wifi: TX kick ac=%u ctrl=0x%08x "
                   "desc_code=%u not forwarded\n", ac, ctrl, desc_code);
 }
+
 
 static void esp8266_wifi_realize(DeviceState *dev, Error **errp)
 {
     Esp8266WifiState *s = ESP8266_WIFI(dev);
 
-    qemu_log_mask(LOG_UNIMP,
+
+    qemu_log_mask(LOG_ESP_WIFI,
                   "esp8266-wifi: backend revision=16 rx_ctrl=%u frame_offset=%u tx_start_irq=0x40000 tx_done_irq=0x80000\n",
                   ESP8266_WIFI_RX_HDR_SIZE, ESP8266_WIFI_RX_HDR_SIZE);
     s->tx_complete_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
@@ -728,7 +1008,7 @@ static void esp8266_wifi_class_init(ObjectClass *klass, void *data)
 
     dc->realize = esp8266_wifi_realize;
     dc->unrealize = esp8266_wifi_unrealize;
-    dc->legacy_reset = esp8266_wifi_reset;
+    device_class_set_legacy_reset(dc, esp8266_wifi_reset);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     dc->desc = "ESP8266 WiFi";
     device_class_set_props(dc, esp8266_wifi_properties);
@@ -754,6 +1034,12 @@ static void esp8266_wdev_write(void *opaque, hwaddr addr, uint64_t value,
     Esp8266WdevState *s = ESP8266_WDEV(opaque);
     Esp8266MachineState *ms = s->ms;
 
+    if (!s->irq_route_set) {
+        s->irq_index = esp8266_wdev_irq_index_detect();
+        s->irq_route_set = true;
+        qemu_log_mask(LOG_ESP_IRQ, "esp8266-wdev: WDEV line on extint %d\n",
+                      s->irq_index);
+    }
     if ((size != 1 && size != 2 && size != 4) ||
         addr + size > ESP8266_WDEV_SIZE || addr / 4 >= ARRAY_SIZE(ms->wdev.reg)) {
         return;
@@ -779,7 +1065,7 @@ static void esp8266_wdev_write(void *opaque, hwaddr addr, uint64_t value,
         if (ms->wdev.mac_irq_active &&
             !ms->wdev.reg[ESP8266_WDEV_INT_STATUS / 4]) {
             ms->wdev.mac_irq_active = false;
-            qemu_irq_lower(ms->cpu->env.irq_inputs[0]);
+            qemu_irq_lower(WDEV_IRQ(ms));
         }
     } else if (addr == ESP8266_WDEV_MAC_TIMER1_CTRL && size == 4) {
         if (value & BIT(31)) {
@@ -793,11 +1079,11 @@ static void esp8266_wdev_write(void *opaque, hwaddr addr, uint64_t value,
     }
 
     if (addr == 0x6c && size == 4) {
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_MMIO,
                       "esp8266-wdev-ch: value=0x%08" PRIx64
                       " pc=0x%08x\n", value, ms->cpu->env.pc);
     }
-    qemu_log_mask(LOG_UNIMP,
+    qemu_log_mask(LOG_ESP_MMIO,
                   "esp8266-wdev: write addr=0x%04" HWADDR_PRIx
                   " size=%u value=0x%08" PRIx64 "\n",
                   addr, size, value);
@@ -827,7 +1113,7 @@ static uint64_t esp8266_wifi_rf_read(void *opaque, hwaddr addr, unsigned size)
     }
     uint32_t count = ++ms->wdev.rf_access_count[addr / 4];
     if (count <= 4 || (count & (count - 1)) == 0) {
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_MMIO,
                       "esp8266-wifi-rf: read addr=0x%02" HWADDR_PRIx
                       " value=0x%08x count=%u\n", addr, value, count);
     }
@@ -845,7 +1131,7 @@ static void esp8266_wifi_rf_write(void *opaque, hwaddr addr, uint64_t value,
     }
     ms->wdev.rf_reg[addr / 4] = value;
     ms->wdev.rf_access_count[addr / 4]++;
-    qemu_log_mask(LOG_UNIMP,
+    qemu_log_mask(LOG_ESP_MMIO,
                   "esp8266-wifi-rf: write addr=0x%02" HWADDR_PRIx
                   " value=0x%08" PRIx64 " pc=0x%08x\n", addr, value,
                   ms->cpu->env.pc);
@@ -877,7 +1163,7 @@ static uint64_t esp8266_wifi_phy_read(void *opaque, hwaddr addr, unsigned size)
     }
     uint32_t count = ++ms->wdev.phy_access_count[addr / 4];
     if (count <= 4 || (count & (count - 1)) == 0) {
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_MMIO,
                       "esp8266-wifi-phy: read addr=0x%03" HWADDR_PRIx
                       " value=0x%08x count=%u\n", addr, value, count);
     }
@@ -895,7 +1181,7 @@ static void esp8266_wifi_phy_write(void *opaque, hwaddr addr, uint64_t value,
     }
     ms->wdev.phy_reg[addr / 4] = value;
     ms->wdev.phy_access_count[addr / 4]++;
-    qemu_log_mask(LOG_UNIMP,
+    qemu_log_mask(LOG_ESP_MMIO,
                   "esp8266-wifi-phy: write addr=0x%03" HWADDR_PRIx
                   " value=0x%08" PRIx64 "\n", addr, value);
 }
@@ -919,7 +1205,7 @@ void esp8266_wdev_reset(Esp8266WdevState *s)
     timer_del(&s->mac_timer);
     s->mac_epoch_ns = getQemu_ns();
     s->mac_irq_active = false;
-    qemu_irq_lower(s->ms->cpu->env.irq_inputs[0]);
+    qemu_irq_lower(WDEV_IRQ(s->ms));
 }
 
 static void esp8266_wdev_init(Object *obj)

@@ -275,7 +275,7 @@ static void esp32c3_gpio_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32c3_gpio_reset;
+    device_class_set_legacy_reset(dc, esp32c3_gpio_reset);
     device_class_set_props(dc, esp32c3_gpio_properties);
 }
 

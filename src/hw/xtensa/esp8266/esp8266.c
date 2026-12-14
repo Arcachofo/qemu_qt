@@ -16,6 +16,8 @@
 #include "qemu/datadir.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "sysemu/blockdev.h"
+#include "sysemu/block-backend.h"
 #include "hw/hw.h"
 #include "hw/boards.h"
 #include "hw/loader.h"
@@ -41,44 +43,41 @@
 
 #define TYPE_ESP8266_CPU    XTENSA_CPU_TYPE_NAME("lx106")
 
-static Esp8266MachineState *esp8266_active_machine;
-
-static void esp8266_simulide_interrupt(void)
-{
-    if( !m_arena || !m_arena->irqNumber || !esp8266_active_machine ) return;
-
-    uint8_t irq_number = m_arena->irqNumber;
-    uint64_t irq_level = m_arena->irqLevel;
-    m_arena->irqNumber = 0;
-
-    /* SimulIDE encodes UART RX bytes in bits 8-15 and marks them with bit 5. */
-    if( irq_number == 34 ) {
-        uart_set_interrupt(ESP32_UART(esp8266_active_machine->uart[0]), irq_level);
-    } else if( irq_number == 35 ) {
-        uart_set_interrupt(ESP32_UART(esp8266_active_machine->uart[1]), irq_level);
-    } else {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "esp8266: unsupported SimulIDE interrupt %u\n",
-                      irq_number);
-    }
-}
-
 /* The user application is loaded at the start of the IRAM, there is
  * no boot ROM in the machine. */
 #define ESP8266_IRAM_BASE   0x40000000
-#define ESP8266_RAW_MAX     0x100000
 #define ESP8266_IROM_BASE   0x40200000
 #define ESP8266_IROM_SIZE   0x100000
 #define ESP8266_ROM_BASE    0x40000000
 #define ESP8266_ROM_SIZE    0x10000
 #define ESP8266_ROM_NAME    "esp8266.rom"
-#define ESP8266_CALL_USER_ROM_NAME "esp8266-call-user.rom"
 
 #define ESP8266_UART0_BASE  0x60000000
 #define ESP8266_UART1_BASE  0x60000f00
 
 #define ESP8266_GPIO_BASE   0x60000300
 #define ESP8266_FRC_BASE    0x60000600
+
+static Esp8266MachineState *esp8266_active_machine;
+
+static void esp8266_simulide_gpio_input(uint32_t state)
+{
+    if( !esp8266_active_machine || !esp8266_active_machine->gpio ) return;
+
+    esp8266_gpio_set_input( ESP8266_GPIO(esp8266_active_machine->gpio), state );
+}
+
+static void esp8266_interrupt( uint64_t irqNumber, uint64_t irqLevel )
+{
+    if( !esp8266_active_machine ) return;
+
+    if( irqNumber == 34 || irqNumber == 35 ) {
+        ESP32UARTState *uart = ESP32_UART( esp8266_active_machine->uart[irqNumber-34] );
+        uart_set_interrupt( uart, irqLevel );
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "esp8266: unsupported SimulIDE interrupt %" PRIu64 "\n", irqNumber);
+    }
+}
 
 static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
 {
@@ -98,79 +97,62 @@ static void esp8266_reset(void *opaque)
     esp8266_i2c_reset(&ms->i2c);
     esp8266_wdev_reset(&ms->wdev);
     esp8266_spi_reset(&ms->spi);
-
-    if (ms->rom_loaded) {
-        /* Boot ROM is present: cpu_reset() already set PC to the
-         * ROM reset vector (VECBASE + 0x80).  The ROM will initialise
-         * DRAM and peripherals, read the firmware entry from the GPIO
-         * cheat, then jump into user code. */
-        return;
+    esp8266_hspi_reset(&ms->hspi);
+    /* UARTs are created after the first call from machine init, so skip
+     * them until they exist. */
+    for (int i = 0; i < 2; ++i) {
+        if (ms->uart[i]) device_cold_reset(ms->uart[i]);
     }
-    /* No boot ROM: jump straight into the user firmware. */
-    ms->cpu->env.sregs[PS] = PS_UM;
-    ms->cpu->env.regs[1] = 0x3ffffff0;
-    ms->cpu->env.pc = ms->fw_entry;
+
+    /* cpu_reset() set PC to the mask ROM reset vector (VECBASE + 0x80). The
+     * ROM initialises DRAM and peripherals, then boots the flash image. The
+     * SPI AHB cache is enabled here so IROM code (flash offset N at
+     * 0x40200000 + N) can be fetched. */
+    ms->spi.reg[ESP8266_SPI_FLASH_CTRL] |= ESP8266_SPI_FLASH_CTRL_ENABLE_AHB;
+    memory_region_set_enabled(&ms->spi.cache, true);
 }
 
-static bool esp8266_load_image(const uint8_t *image, size_t image_size,
-                                AddressSpace *as, uint64_t *entry,
-                                uint8_t *flash_image)
+/* Fill the SPI flash buffer from a "-drive if=mtd,format=raw" image, like the
+ * ESP32 family does. The image is read once at startup; flash writes stay in
+ * the emulated buffer and are not written back to the file. */
+static void esp8266_load_flash_drive(Esp8266MachineState *ms, BlockBackend *blk)
 {
-    if (image_size < 8 || image[0] != 0xe9) {
-        return false;
-    }
+    int64_t len = blk_getlength(blk);
+    uint8_t first = 0;
+    int ret;
 
-    /* Arduino's combined image stores the application E9 image at the next
-     * flash sector after eboot. With no boot ROM, load and enter that image
-     * directly instead of trying to execute eboot without a ROM stack. */
-    size_t header_offset = 0;
-    if (image_size > 0x1008 && image[0x1000] == 0xe9) {
-        header_offset = 0x1000;
-    }
-
-    uint8_t segment_count = image[header_offset + 1];
-    if (!segment_count || segment_count > 16) {
-        error_report("Invalid ESP8266 image segment count %u", segment_count);
+    /* Claim the drive for the SPI flash device, otherwise QEMU reports it
+     * as an orphaned "-drive if=mtd" on this machine. */
+    if (blk_attach_dev(blk, DEVICE(&ms->spi)) < 0) {
+        error_report("ESP8266 flash drive is already in use");
         exit(1);
     }
 
-    *entry = ldl_le_p(image + header_offset + 4);
-
-    /* ESP8266 flash cache maps flash offset N at 0x40200000 + N. Arduino
-     * images contain eboot at offset zero and the application at 0x1000;
-     * only the RAM segments are described by the first E9 header. The whole
-     * image is copied into the SPI controller's AHB cache window so the ROM
-     * bootloader (and the running firmware) can read it back via 0x40200000
-     * or through SPI command-mode reads. */
-    if (flash_image) {
-        size_t mapped_size = MIN(image_size, (size_t)ESP8266_MAX_FLASH_SZ);
-        memcpy(flash_image, image, mapped_size);
+    /* Same accepted sizes as the ESP32, ESP32-C3 and ESP32-S3 machines. */
+    switch (len) {
+    case 2 * 1024 * 1024:
+    case 4 * 1024 * 1024:
+    case 8 * 1024 * 1024:
+    case 16 * 1024 * 1024:
+        break;
+    default:
+        error_report("ESP8266 flash image size %" PRId64 " is not supported "
+                     "(only 2, 4, 8, 16 MB)", len);
+        exit(1);
     }
 
-    size_t offset = header_offset + 8;
-    for (unsigned i = 0; i < segment_count; ++i) {
-        if (offset + 8 > image_size) {
-            error_report("Truncated ESP8266 image segment header");
-            exit(1);
-        }
-
-        uint32_t address = ldl_le_p(image + offset);
-        uint32_t length = ldl_le_p(image + offset + 4);
-        offset += 8;
-        if (length > 16 * MiB || offset + length > image_size) {
-            error_report("Invalid ESP8266 image segment %u length %u", i, length);
-            exit(1);
-        }
-
-        if (address < ESP8266_IROM_BASE ||
-            address >= ESP8266_IROM_BASE + ESP8266_IROM_SIZE) {
-            char *name = g_strdup_printf("esp8266.segment.%u", i);
-            rom_add_blob_fixed_as(name, image + offset, length, address, as);
-            g_free(name);
-        }
-        offset += length;
+    ret = blk_pread(blk, 0, 1, &first, 0);
+    if (ret < 0 || first != 0xe9) {
+        error_report("ESP8266 flash image has no bootloader header (0xE9) at 0x0");
+        exit(1);
     }
-    return true;
+
+    ret = blk_pread(blk, 0, len, ms->spi.flash_image, 0);
+    if (ret < 0) {
+        error_report("Could not read ESP8266 flash image: %s", strerror(-ret));
+        exit(1);
+    }
+    ms->flash_drive = true;
 }
 
 static void esp8266_machine_init(MachineState *machine)
@@ -181,32 +163,35 @@ static void esp8266_machine_init(MachineState *machine)
     ms->cpu->env.sregs[PRID] = 0;
     ms->fw_entry = ESP8266_IRAM_BASE;
     esp8266_active_machine = ms;
-    setSimulideInterruptHandler(esp8266_simulide_interrupt);
-    updtCpuFreqHz(80000000);
+    setSimulideInterruptHandler( esp8266_interrupt );
+    //updtCpuFreqHz(80000000);
+    updtSimuFreq(80000000, 80000000);
 
     /* Peripheral devices are created and realized before the first
      * esp8266_reset() below: their instance_init builds the MMIO regions,
      * timers and backing stores that the reset helpers touch. Address
      * mapping happens later, next to the other window mappings. */
-    object_initialize_child(OBJECT(machine), "dport", &ms->dport,
-                            TYPE_ESP8266_DPORT);
-    object_initialize_child(OBJECT(machine), "iomux", &ms->iomux,
-                            TYPE_ESP8266_IOMUX);
-    object_initialize_child(OBJECT(machine), "rtc", &ms->rtc,
-                            TYPE_ESP8266_RTC);
-    object_initialize_child(OBJECT(machine), "i2c", &ms->i2c,
-                            TYPE_ESP8266_I2C);
-    object_initialize_child(OBJECT(machine), "spi", &ms->spi,
-                            TYPE_ESP8266_SPI);
-    object_initialize_child(OBJECT(machine), "wdev", &ms->wdev,
-                            TYPE_ESP8266_WDEV);
+    object_initialize_child( OBJECT(machine), "dport", &ms->dport, TYPE_ESP8266_DPORT);
+    object_initialize_child( OBJECT(machine), "iomux", &ms->iomux, TYPE_ESP8266_IOMUX);
+    object_initialize_child( OBJECT(machine), "rtc"  , &ms->rtc  , TYPE_ESP8266_RTC);
+    object_initialize_child( OBJECT(machine), "i2c"  , &ms->i2c  , TYPE_ESP8266_I2C);
+    object_initialize_child( OBJECT(machine), "spi"  , &ms->spi  , TYPE_ESP8266_SPI);
+    object_initialize_child( OBJECT(machine), "hspi" , &ms->hspi , TYPE_ESP8266_HSPI);
+    object_initialize_child( OBJECT(machine), "wdev" , &ms->wdev , TYPE_ESP8266_WDEV);
     ms->wdev.ms = ms;
-    sysbus_realize(SYS_BUS_DEVICE(&ms->dport), &error_fatal);
-    sysbus_realize(SYS_BUS_DEVICE(&ms->iomux), &error_fatal);
-    sysbus_realize(SYS_BUS_DEVICE(&ms->rtc), &error_fatal);
-    sysbus_realize(SYS_BUS_DEVICE(&ms->i2c), &error_fatal);
-    sysbus_realize(SYS_BUS_DEVICE(&ms->spi), &error_fatal);
-    sysbus_realize(SYS_BUS_DEVICE(&ms->wdev), &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->dport), &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->iomux), &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->rtc)  , &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->i2c)  , &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->spi)  , &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->hspi) , &error_fatal);
+    sysbus_realize( SYS_BUS_DEVICE(&ms->wdev) , &error_fatal);
+
+    /* -drive if=mtd: full SPI flash image, booted by the mask ROM. */
+    DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
+    if (dinfo) {
+        esp8266_load_flash_drive(ms, blk_by_legacy_dinfo(dinfo));
+    }
 
     /* The lx106 config defines two reset vectors: RESET0 at 0x50000000
      * (unmapped) and RESET1 at 0x40000080 (ROM).  cpu_reset() selects
@@ -241,59 +226,39 @@ static void esp8266_machine_init(MachineState *machine)
         memory_region_add_subregion(get_system_memory(), 0x3ff10000, &xlmigap);
     }
 
-    bool have_fw = machine->firmware || machine->kernel_filename;
-    const char *fw_path = have_fw
-        ? (machine->firmware ? machine->firmware : machine->kernel_filename)
-        : NULL;
-
-    /* E9 images (the Arduino/SDK combined flash layout) rely on the ROM's
-     * chip/DRAM initialisation and are entered through the "call-user" ROM
-     * handoff.  Raw flat blobs and ELF images are self-contained and must be
-     * entered directly (the original behaviour); otherwise a short example
-     * such as blink.bin would be overwritten by the ROM at 0x40000000 and
-     * never run. */
-    bool is_e9 = false;
-    if (fw_path) {
-        g_autofree char *fw_buf = NULL;
-        gsize fw_len = 0;
-        if (g_file_get_contents(fw_path, &fw_buf, &fw_len, NULL)
-            && fw_len >= 8 && (uint8_t)fw_buf[0] == 0xe9) {
-            is_e9 = true;
-        }
+    if (machine->firmware || machine->kernel_filename) {
+        error_report("ESP8266: -kernel/-bios is not supported; use "
+                     "-drive file=<full flash image>,if=mtd,format=raw");
+        exit(1);
+    }
+    if (!ms->flash_drive) {
+        error_report("ESP8266: no flash image; use "
+                     "-drive file=<full flash image>,if=mtd,format=raw");
+        exit(1);
     }
 
-    /* The mask ROM is proprietary and is therefore not bundled. When an E9
-     * user firmware image is supplied, load the "call-user" variant of the
-     * ROM: it performs the same chip initialisation but then reads the
-     * firmware entry from the GPIO cheat register (offset 0x80, served by the
-     * SimulIDE bridge) and jumps straight into user code, bypassing the
-     * on-flash bootloader chain (which is not modelled).  Self-contained
-     * firmware remains supported without it. */
-    if (have_fw && is_e9) {
-        const char *rom_name = ESP8266_CALL_USER_ROM_NAME;
-        g_autofree char *rom_filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom_name);
+    /* The mask ROM is proprietary and is not bundled. */
+    {
+        g_autofree char *rom_filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, ESP8266_ROM_NAME);
+        gsize fsize = 0;
+        g_autoptr(GError) gerr = NULL;
+        g_autofree char *rom_data = NULL;
+
         if (!rom_filename) {
-            rom_name = ESP8266_ROM_NAME;
-            rom_filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom_name);
+            error_report("ESP8266 flash image needs the mask ROM '%s'", ESP8266_ROM_NAME);
+            exit(1);
         }
-        if (rom_filename) {
-            gsize fsize = 0;
-            g_autoptr(GError) gerr = NULL;
-            g_autofree char *rom_data = NULL;
-
-            if (!g_file_get_contents(rom_filename, &rom_data, &fsize, &gerr)) {
-                error_report("Could not read ESP8266 ROM '%s': %s", rom_filename, gerr->message);
-                exit(1);
-            }
-            if (fsize < ESP8266_ROM_SIZE) {
-                error_report("ESP8266 ROM '%s' is too small", rom_filename);
-                exit(1);
-            }
-
-            rom_add_blob_fixed(rom_name, rom_data, ESP8266_ROM_SIZE, ESP8266_ROM_BASE);
-            ms->rom_loaded = true;
-            printf("Qemu: ROM loaded: %s\n", rom_name );
+        if (!g_file_get_contents(rom_filename, &rom_data, &fsize, &gerr)) {
+            error_report("Could not read ESP8266 ROM '%s': %s", rom_filename, gerr->message);
+            exit(1);
         }
+        if (fsize < ESP8266_ROM_SIZE) {
+            error_report("ESP8266 ROM '%s' is too small", rom_filename);
+            exit(1);
+        }
+        rom_add_blob_fixed(ESP8266_ROM_NAME, rom_data, ESP8266_ROM_SIZE, ESP8266_ROM_BASE);
+        ms->rom_loaded = true;
+        printf("Qemu: ROM loaded: %s\n", ESP8266_ROM_NAME);
     }
 
     /* UARTs: reuse the ESP32 UART model, register layout matches */
@@ -316,11 +281,12 @@ static void esp8266_machine_init(MachineState *machine)
     DeviceState *gpio = qdev_new(TYPE_ESP8266_GPIO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     memory_region_add_subregion(get_system_memory(), ESP8266_GPIO_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));
-    /* GPIO interrupt output is extint 4 (ETS_GPIO_INUM). Input-change
-     * detection and the pin-config registers are still TODO. */
+    /* GPIO interrupt output is extint 4 (ETS_GPIO_INUM). The GPIO model
+     * latches edge/level events from the SimulIDE input notification. */
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0,
                        xtensa_get_extints(&ms->cpu->env)[4]);
     ms->gpio = gpio;
+    setSimulideGpioHandler(esp8266_simulide_gpio_input);
 
     /* SPI flash controller: register interface plus an AHB cache window at
      * 0x40200000 that mirrors the flash image. */
@@ -341,6 +307,10 @@ static void esp8266_machine_init(MachineState *machine)
     memory_region_add_subregion_overlap(get_system_memory(), ESP8266_FRC_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(frc), 0), 2);
 
     /* Peripheral windows touched by the ROM during initialization. */
+    /* HSPI (SPI1) master, bridged to the SimulIDE HSPI component. */
+    memory_region_add_subregion(get_system_memory(), ESP8266_HSPI_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->hspi), 0));
+
     memory_region_add_subregion(get_system_memory(), ESP8266_IOMUX_BASE,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->iomux), 0));
 
@@ -374,59 +344,11 @@ static void esp8266_machine_init(MachineState *machine)
 
     create_unimplemented_device("esp8266.sdio", 0x60000e00, 0x100);
 
-    uint64_t entry = ESP8266_IRAM_BASE;
-
-    /* Firmware may be an ELF, an Espressif 0xe9 image, or a self-contained
-     * flat IRAM blob. */
-    if (machine->firmware || machine->kernel_filename) {
-        const char *fw = machine->firmware ? machine->firmware
-                                           : machine->kernel_filename;
-        int size = load_elf(fw, NULL, translate_phys_addr, ms->cpu,
-                            &entry, NULL, NULL, NULL, 0 /* little-endian */,
-                            EM_XTENSA, 0, 0);
-        if (size < 0) {
-            g_autofree char *image = NULL;
-            gsize image_size = 0;
-            g_autoptr(GError) error = NULL;
-            if (!g_file_get_contents(fw, &image, &image_size, &error)) {
-                error_report("Error: could not read firmware '%s': %s", fw,
-                             error->message);
-                exit(1);
-            }
-            if (!esp8266_load_image((uint8_t *)image, image_size,
-                                    CPU(ms->cpu)->as, &entry,
-                                    ms->spi.flash_image)) {
-                if (image_size > ESP8266_RAW_MAX) {
-                    error_report("Error: firmware image (%zu bytes) larger "
-                                 "than IRAM (%d bytes)", image_size,
-                                 ESP8266_RAW_MAX);
-                    exit(1);
-                }
-                rom_add_blob_fixed_as("esp8266.raw", image, image_size,
-                                      ESP8266_IRAM_BASE, CPU(ms->cpu)->as);
-                entry = ESP8266_IRAM_BASE;
-            }
-        }
-    } else {
-        error_report("Error: no firmware specified, use -bios <fw>");
-        exit(1);
-    }
-
-    ms->fw_entry = entry;
-    if (ms->rom_loaded) {
-        Esp8266GpioState *gs = ESP8266_GPIO(ms->gpio);
-        gs->user_entry = entry;
-        /* ROM bootloader will initialise DRAM and peripherals, then
-         * read the firmware entry from the GPIO cheat at offset 0x80.
-         * Re-run the full reset so that cpu_reset() puts the CPU back
-         * into kernel mode (the earlier esp8266_reset() call set
-         * PS=PS_UM before the ROM was loaded). */
-        esp8266_reset(ms);
-    } else {
-        ms->cpu->env.pc = entry;
-    }
-    qemu_log("esp8266: loaded firmware, entry point 0x%08" PRIx64 "\n", entry);
-
+    ms->fw_entry = ESP8266_IRAM_BASE;
+    /* The ROM boots the flash image; re-run the full reset so cpu_reset()
+     * puts the CPU back into kernel mode (the earlier esp8266_reset() call
+     * ran before the ROM was loaded). */
+    esp8266_reset(ms);
 }
 
 static void esp8266_machine_class_init(ObjectClass *oc, void *data)

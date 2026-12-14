@@ -92,6 +92,7 @@ typedef struct ESPUARTState {
     QEMUTimer tx_timer;
     bool throttle_rx;
     bool rxfifo_tout;
+    bool tx_done;
     unsigned baud_rate;
     uint64_t frame_time_ns;
 
@@ -115,12 +116,23 @@ typedef struct ESPUARTState {
     uint32_t rx_full_threshold;
 } ESP32UARTState;
 
+/* Reference clock seen by the UART baud generator:
+ *   baud = (src_hz * 16 * div_den) / (clkdiv_scaled * div_num)
+ * where clkdiv_scaled is the CLKDIV register value times 16 plus its fraction. */
+typedef struct ESP32UARTRefClk {
+    uint32_t src_hz;
+    uint32_t div_num;
+    uint32_t div_den;
+} ESP32UARTRefClk;
+
 typedef struct ESPUARTClass {
     SysBusDeviceClass parent_class;
 
     /* Virtual attributes/methods */
     void (*uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
     uint64_t (*uart_read)(void *opaque, hwaddr addr, unsigned int size);
+    /* Reference clock selection; chips with their own clock tree override it */
+    void (*get_ref_clk)(ESP32UARTState *s, ESP32UARTRefClk *ref);
 } ESP32UARTClass;
 
 
@@ -136,4 +148,6 @@ void esp32_uart_set_rx_timeout(ESP32UARTState *s);
  * the configured threshold.
  */
 void esp32_uart_update_irq(ESP32UARTState *s);
+void esp32_uart_update_baud(ESP32UARTState *s);
+void esp32_uart_sync_baud(ESP32UARTState *s);
 void uart_set_interrupt(ESP32UARTState *s, uint64_t irqLevel);

@@ -30,8 +30,7 @@ static uint64_t esp8266_rtc_read(void *opaque, hwaddr addr, unsigned size)
     return s->reg[addr / 4];
 }
 
-static void esp8266_rtc_write(void *opaque, hwaddr addr, uint64_t value,
-                              unsigned size)
+static void esp8266_rtc_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Esp8266RtcState *s = ESP8266_RTC(opaque);
     if( size != 4 || (addr & 3) || addr / 4 >= ARRAY_SIZE(s->reg) )
@@ -53,14 +52,19 @@ static const MemoryRegionOps esp8266_rtc_ops = {
 void esp8266_rtc_reset(Esp8266RtcState *s)
 {
     memset(s->reg, 0, sizeof(s->reg));
+    /* Boot ROM reset cause. RTC_STATE1 (0x14), bits 3:0, holds the hardware
+     * reset code (1 = power-on, per components/esp8266/include/esp8266/
+     * rtc_register.h). Offset 0x08 is set to 6 as observed during boot; its
+     * meaning is not identified yet. */
+    s->reg[0x08 / 4] = 6;
+    s->reg[0x14 / 4] = 1;
 }
 
 static void esp8266_rtc_init(Object *obj)
 {
     Esp8266RtcState *s = ESP8266_RTC(obj);
 
-    memory_region_init_io(&s->iomem, obj, &esp8266_rtc_ops, s,
-                          "esp8266.rtc", ESP8266_RTC_SIZE);
+    memory_region_init_io(&s->iomem, obj, &esp8266_rtc_ops, s, "esp8266.rtc", ESP8266_RTC_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 

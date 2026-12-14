@@ -28,6 +28,11 @@ typedef struct qemuArena{
     double   ps_per_inst;
     uint64_t i2cRxData[2];   // Last byte received by a SimulIDE TWI bridge
     uint64_t i2cRxReady[2]; // Set after i2cRxData is published
+    uint64_t gpioIn;         // GPIO input levels published by SimulIDE
+    uint64_t gpioSeq;        // Incremented after each gpioIn update
+    //uint8_t  uartRxData[2][128]; // SimulIDE-to-QEMU ESP8266 UART RX ring buffers
+    //uint32_t uartRxHead[2];      // not used by now
+    //uint32_t uartRxTail[2];
 } qemuArena_t;
 
 enum esp32Actions{
@@ -64,23 +69,13 @@ enum simAction{
 extern volatile qemuArena_t* m_arena;
 // ------------------------------------------------
 
-#define SIMU_SPIN_TIMEOUT_SEC 10  // Wall-clock bound for arena handshakes
-                                  // (real time: virtual time is frozen while
-                                  //  spinning). Disabled by SIMULIDE_DEBUG=1.
 
-// Arm a new spin deadline (call before entering a wait loop).
-void simuSpinBegin( void );
-
-// Wait one iteration: returns immediately in debug mode (spin forever);
-// otherwise exits the process once the deadline is exceeded.
-void simuSpinWait( const char* where );
+// Non-zero while a handshake spin is in progress.
+// Virtual time must not advance (icount warp) while this is set.
+int simuSpinActive( void );
 
 
-uint64_t getQemu_ps(void);
 uint64_t getQemu_ns(void);
-
-//bool waitEvent(void);
-void waitForSynch(void);
 
 uint64_t readReg( uint64_t addr );
 void writeReg( uint64_t addr, uint64_t value );
@@ -88,11 +83,27 @@ void writeReg( uint64_t addr, uint64_t value );
 int simuMain( int argc, char** argv );
 
 void updtCpuFreqHz( uint32_t clockHz );
+void updtSimuFreq( uint32_t cpuHz, uint32_t apbHz ); // Also notifies SimulIDE (SIM_FREQ)
 
-typedef void (*SimulideInterruptHandler)(void);
+void updtStmFreqs( uint32_t cpuHz, uint32_t apb1Hz, uint32_t apb2Hz );
+
+// APB clock shared by the peripherals of the chip (one SoC per QEMU process).
+// Observers are called after the value changes, with the new frequency.
+typedef void (*SimuApbFreqObserver)( void *opaque, uint32_t apbHz );
+uint32_t simuGetApbFreq( void );
+void simuSetApbFreq( uint32_t apbHz );       // No-op if unchanged
+void simuApbFreqRegister( SimuApbFreqObserver cb, void *opaque );
+void simuApbFreqUnregister( SimuApbFreqObserver cb, void *opaque );
+
+typedef void (*SimulideInterruptHandler)(uint64_t,uint64_t);
 void setSimulideInterruptHandler( SimulideInterruptHandler handler );
 bool dispatchSimulideInterrupt( void );
 
-void setInterrupt(void);
+typedef void (*SimulideGpioHandler)(uint32_t state);
+void setSimulideGpioHandler( SimulideGpioHandler handler );
+void dispatchSimulideGpio( void );
+
+void updtInterrupts();
+void setInterrupt( uint64_t number, uint64_t level );
 
 #endif

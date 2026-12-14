@@ -28,17 +28,26 @@
 #include "qemu/osdep.h"
 #include "qemu-main.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "sysemu/runstate.h"
 #include "sysemu/sysemu.h"
 #include "sysemu/cpu-timers.h"
 #include "hw/irq.h"
 //#include "hw/arm/stm32f10xx/stm32f10xx.h"
 
+
+#define SIMU_SPIN_TIMEOUT_SEC 10  // Wall-clock bound for arena handshakes \
+    // (real time: virtual time is frozen while \
+    //  spinning). Disabled by SIMULIDE_DEBUG=1.
+
+
 // ------------------------------------------------
 // -------- ARENA ---------------------------------
 
 volatile qemuArena_t* m_arena = NULL;
 static SimulideInterruptHandler m_simulideInterruptHandler = NULL;
+static SimulideGpioHandler m_simulideGpioHandler = NULL;
+static uint64_t m_simulideGpioSeq;
 
 void setSimulideInterruptHandler( SimulideInterruptHandler handler )
 {
@@ -49,8 +58,30 @@ bool dispatchSimulideInterrupt( void )
 {
     if( !m_simulideInterruptHandler ) return false;
 
-    m_simulideInterruptHandler();
+    uint64_t pending = m_arena->irqNumber;
+    if( !pending ) return true;
+
+    m_simulideInterruptHandler( pending, m_arena->irqLevel );
+    m_arena->irqNumber = 0;
+
     return true;
+}
+
+void setSimulideGpioHandler( SimulideGpioHandler handler )
+{
+    m_simulideGpioHandler = handler;
+    m_simulideGpioSeq = 0;
+}
+
+void dispatchSimulideGpio( void )
+{
+    if( !m_simulideGpioHandler || !m_arena ) return;
+
+    uint64_t seq = m_arena->gpioSeq;
+    if( seq == m_simulideGpioSeq ) return;
+    m_simulideGpioSeq = seq;
+    //printf("dispatchSimulideGpio %lu %lu\n", seq, m_arena->gpioIn ); fflush( stdout );
+    m_simulideGpioHandler( (uint32_t)m_arena->gpioIn );
 }
 
 // ------------------------------------------------
@@ -69,22 +100,41 @@ static uint64_t wallclock_ms( void )
     return (uint64_t)ts.tv_sec*1000 + (uint64_t)ts.tv_nsec/1000000;
 }
 
-void simuSpinBegin( void )
+static volatile int m_spinActive;
+
+void simuSpinBegin( void ) // Arm a new spin deadline (call before entering a wait loop).
 {
     m_spinDeadline_ms = wallclock_ms() + (uint64_t)SIMU_SPIN_TIMEOUT_SEC*1000;
+    m_spinActive = 1;
 }
 
+void simuSpinEnd( void ) // Leave a wait loop started with simuSpinBegin(). Must be called on every exit.
+{
+    m_spinActive = 0;
+
+    /* A warp dropped during the spin would never be re-armed: wake the
+     * main loop so icount_start_warp_timer() runs again. */
+    if( icount_take_skipped_warp() ) qemu_notify_event();
+}
+
+int simuSpinActive( void )
+{
+    return m_spinActive;
+}
+
+// Wait one iteration: returns immediately in debug mode (spin forever);
+// otherwise exits the process once the deadline is exceeded.
 void simuSpinWait( const char* where )
 {
     if( m_debugMode ) return; // spin forever, kill manually if wedged
 
     if( wallclock_ms() >= m_spinDeadline_ms )
     {
-        printf("Qemu: %s TIMEOUT after %i s without SimulIDE, exiting\n",
-               where, SIMU_SPIN_TIMEOUT_SEC );
+        printf("Qemu: %s TIMEOUT after %i s without SimulIDE, exiting\n", where, SIMU_SPIN_TIMEOUT_SEC );
         fflush( stdout );
         exit( 1 );
     }
+    updtInterrupts();
 }
 
 // ------------------------------------------------
@@ -92,41 +142,48 @@ void simuSpinWait( const char* where )
 uint64_t m_lastQemuTime;
 static int m_lastQemuTimeWriterTid;
 static int m_lastQemuTimeWriter;
-static uint64_t m_lastSimuEventWallNs;
-static uint64_t m_lastSimuEventVirtualNs;
-static int64_t m_lastSimuEventRawIcount;
-static uint64_t m_simuEventReportWallNs;
-static uint64_t m_simuEventCount;
-static uint64_t m_simuEventDeltaSumNs;
-static uint64_t m_simuEventDeltaMinNs;
-static uint64_t m_simuEventDeltaMaxNs;
-static uint64_t m_simuEventVirtualDeltaSumNs;
-static uint64_t m_simuEventVirtualDeltaMinNs;
-static uint64_t m_simuEventVirtualDeltaMaxNs;
-static uint64_t m_simuEventRawDeltaSum;
-static uint64_t m_simuEventRawDeltaMin;
-static uint64_t m_simuEventRawDeltaMax;
-static uint64_t m_simuEventWaitSumNs;
-static uint64_t m_simuEventWaitMinNs;
-static uint64_t m_simuEventWaitMaxNs;
-static uint64_t m_simuEventDurationSumNs;
-static uint64_t m_simuEventDurationMinNs;
-static uint64_t m_simuEventDurationMaxNs;
 
 uint64_t period_ns;
 uint64_t period_ps;
 
 QEMUTimer* qtimer;
 
-static uint64_t wallclock_ns( void )
+//static uint64_t wallclock_ns( void )
+//{
+//    struct timespec ts;
+//#ifdef __linux__
+//    clock_gettime( CLOCK_MONOTONIC, &ts );
+//#else
+//    timespec_get( &ts, TIME_UTC );
+//#endif
+//    return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec;
+//}
+
+
+void waitForSynch(void)
 {
-    struct timespec ts;
-#ifdef __linux__
-    clock_gettime( CLOCK_MONOTONIC, &ts );
-#else
-    timespec_get( &ts, TIME_UTC );
-#endif
-    return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec;
+    //printf("Qemu: wait for Action at time %lu\n",  m_lastQemuTime ); fflush( stdout );
+
+    uint64_t previous = m_lastQemuTime;
+    uint64_t now = icount_get_ns();
+    m_lastQemuTime = now;
+    m_lastQemuTimeWriterTid = qemu_get_thread_id();
+    m_lastQemuTimeWriter = 1; // waitForSynch
+    if( now < previous )
+    {
+        printf("QEMU SYNC watermark regressed in waitForSynch: thread=%d old=%llu now=%llu raw_icount=%lld ps_per_inst=%.3f\n",
+               qemu_get_thread_id(), (unsigned long long)previous,
+               (unsigned long long)now, (long long)icount_get_raw(),
+               icount_get_ps_per_inst());
+        fflush( stdout );
+    }
+    simuSpinBegin();
+    while( m_arena->simuTime )  // Wait for SimulIDE to execute previous action
+        simuSpinWait( "waitForSynch" );
+    simuSpinEnd();
+
+    dispatchSimulideGpio();
+    updtInterrupts();
 }
 
 uint64_t readReg( uint64_t addr )
@@ -135,7 +192,7 @@ uint64_t readReg( uint64_t addr )
 
     waitForSynch();
     m_arena->regAddr    = addr;
-    //m_arena->regData    = 0;
+    m_arena->regData    = 0;
     m_arena->qemuAction = 0;
     m_arena->simuAction = SIM_READ;
     m_arena->simuTime = icount_get_ps();
@@ -145,13 +202,15 @@ uint64_t readReg( uint64_t addr )
     simuSpinBegin();
     while( !m_arena->qemuAction )  // Wait for SimulIDE to execute Read
         simuSpinWait( "readReg" );
+    simuSpinEnd();
     if( m_arena->qemuAction != SIM_READ )
     {
         printf("Qemu: readReg m_arena->qemuAction != SIM_READ\n"); fflush( stdout );
         return 0;
     }
 
-    if( m_arena->irqNumber ) setInterrupt();
+    dispatchSimulideGpio();
+    updtInterrupts();
 
     return m_arena->regData;
 }
@@ -166,6 +225,15 @@ void writeReg( uint64_t addr, uint64_t value )
     m_arena->simuAction = SIM_WRITE;
     m_arena->simuTime = icount_get_ps();
     //if( m_arena->simuTime == 0 ) printf("Qemu: writeReg 0\n"); fflush( stdout );
+}
+
+void updtInterrupts()
+{
+    uint64_t pending = m_arena->irqNumber;
+    if( !pending ) return;
+
+    setInterrupt( pending, m_arena->irqLevel );
+    m_arena->irqNumber = 0;
 }
 
 void updtCpuFreqHz( uint32_t clock_Hz )
@@ -188,11 +256,73 @@ void updtCpuFreqHz( uint32_t clock_Hz )
     //printf("Qemu: CPU freq: %f MHz at %lu\n", clock_MHz, qemuTime );
 }
 
-uint64_t getQemu_ps(void)
+#define SIMU_APB_OBSERVERS_MAX 16
+
+static uint32_t simu_apb_freq_hz = 80000000;
+static struct {
+    SimuApbFreqObserver cb;
+    void *opaque;
+} simu_apb_observers[SIMU_APB_OBSERVERS_MAX];
+static int simu_apb_observer_count;
+
+uint32_t simuGetApbFreq( void )
 {
-    uint64_t qemuTime = icount_get_ps(); //qemu_clock_get_ns( QEMU_CLOCK_VIRTUAL ); // ns //icount_get_ps; //
-    //qemuTime *= 1000;
-    return qemuTime;
+    return simu_apb_freq_hz;
+}
+
+void simuSetApbFreq( uint32_t apbHz )
+{
+    if( apbHz == 0 || apbHz == simu_apb_freq_hz ) return;
+    simu_apb_freq_hz = apbHz;
+
+    for( int i = 0; i < simu_apb_observer_count; i++ ){
+        simu_apb_observers[i].cb( simu_apb_observers[i].opaque, apbHz );
+    }
+}
+
+void simuApbFreqRegister( SimuApbFreqObserver cb, void *opaque )
+{
+    if( simu_apb_observer_count >= SIMU_APB_OBSERVERS_MAX ) return;
+    simu_apb_observers[simu_apb_observer_count].cb = cb;
+    simu_apb_observers[simu_apb_observer_count].opaque = opaque;
+    simu_apb_observer_count++;
+}
+
+void simuApbFreqUnregister( SimuApbFreqObserver cb, void *opaque )
+{
+    for( int i = 0; i < simu_apb_observer_count; i++ ){
+        if( simu_apb_observers[i].cb == cb && simu_apb_observers[i].opaque == opaque ){
+            simu_apb_observer_count--;
+            simu_apb_observers[i] = simu_apb_observers[simu_apb_observer_count];
+            return;
+        }
+    }
+}
+
+/* Apply a CPU/APB clock change: peripherals rebase their timers first (at the
+ * old rate), then QEMU instruction timing is updated, then SimulIDE is told
+ * (SIM_FREQ) so it updates m_cpuFreq/m_apbFreq and the modules. */
+void updtSimuFreq( uint32_t cpuHz, uint32_t apbHz )
+{
+    simuSetApbFreq( apbHz );
+    updtCpuFreqHz( cpuHz );
+
+    waitForSynch();
+    m_arena->regData    = cpuHz;
+    m_arena->regAddr    = apbHz;
+    m_arena->simuAction = SIM_FREQ;
+    m_arena->simuTime   = icount_get_ps();
+}
+
+void updtStmFreqs( uint32_t cpuHz, uint32_t apb1Hz, uint32_t apb2Hz )
+{
+    updtCpuFreqHz( cpuHz );
+
+    waitForSynch();
+    m_arena->regData    = apb1Hz;
+    m_arena->regAddr    = apb2Hz;
+    m_arena->simuAction = SIM_FREQ;
+    m_arena->simuTime   = icount_get_ps();
 }
 
 uint64_t getQemu_ns(void)
@@ -200,35 +330,11 @@ uint64_t getQemu_ns(void)
     return icount_get_ns();
 }
 
-void waitForSynch(void)
-{
-    //printf("Qemu: wait for Action at time %lu\n",  m_lastQemuTime ); fflush( stdout );
-
-    uint64_t previous = m_lastQemuTime;
-    uint64_t now = icount_get_ns();
-    m_lastQemuTime = now;
-    qatomic_set(&m_lastQemuTimeWriterTid, qemu_get_thread_id());
-    qatomic_set(&m_lastQemuTimeWriter, 1); // waitForSynch
-    if( now < previous )
-    {
-        printf("QEMU SYNC watermark regressed in waitForSynch: thread=%d old=%llu now=%llu raw_icount=%lld ps_per_inst=%.3f\n",
-               qemu_get_thread_id(), (unsigned long long)previous,
-               (unsigned long long)now, (long long)icount_get_raw(),
-               icount_get_ps_per_inst());
-        fflush( stdout );
-    }
-    if( now == 0 ) return;
-
-    simuSpinBegin();
-    while( m_arena->simuTime )  // Wait for SimulIDE to execute previous action
-        simuSpinWait( "waitForSynch" );
-
-    if( m_arena->irqNumber ) setInterrupt();
-}
-
 static void simu_event( void* )
 {
-    if( !m_arena->running ) return;
+    if( !m_arena->running  ) return;
+
+    dispatchSimulideGpio();
 
     uint64_t now_ns = icount_get_ns();
     uint64_t last_before = m_lastQemuTime;
@@ -255,13 +361,13 @@ static void simu_event( void* )
         m_arena->simuTime = now_ns*1000;
 
         m_lastQemuTime = now_ns;
-        qatomic_set(&m_lastQemuTimeWriterTid, qemu_get_thread_id());
-        qatomic_set(&m_lastQemuTimeWriter, 2); // simu_event
+        m_lastQemuTimeWriterTid = qemu_get_thread_id();
+        m_lastQemuTimeWriter = 2; // simu_event
     }
     else if( now_ns < last_before )   // Time regression
     {
-        int writer_tid = qatomic_read(&m_lastQemuTimeWriterTid);
-        int writer = qatomic_read(&m_lastQemuTimeWriter);
+        int writer_tid = m_lastQemuTimeWriterTid;
+        int writer     = m_lastQemuTimeWriter;
         printf("Qemu: simu_event time error thread=%d now=%llu lastQemuTime=%llu writer=%s/%d raw_icount=%lld ps_per_inst=%.3f simuTime=%llu simuAction=%llu qemuAction=%llu\n",
                qemu_get_thread_id(), (unsigned long long)now_ns,
                (unsigned long long)last_before,
@@ -273,7 +379,7 @@ static void simu_event( void* )
                (unsigned long long)m_arena->qemuAction);
         fflush( stdout );
     }
-    else if( m_arena->irqNumber ) setInterrupt();
+    else updtInterrupts();
 
     //printf("Qemu: simu_event next %lu\n", now_ns+period_ns ); fflush( stdout );
 

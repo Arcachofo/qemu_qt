@@ -16,9 +16,11 @@
 #define ESP32S3_UART_CLASS(klass) OBJECT_CLASS_CHECK(ESP32S3UARTClass, klass, TYPE_ESP32S3_UART)
 
 typedef struct ESP32S3UARTState {
+    /* Must stay the first member: the parent is cast from this state */
     ESP32UARTState parent;
 
     uint32_t conf1;
+    uint32_t clk_conf;
 } ESP32S3UARTState;
 
 typedef struct ESP32S3UARTClass {
@@ -28,6 +30,7 @@ typedef struct ESP32S3UARTClass {
      * by device_class_set_parent_* functions. They can then be called in the
      * respective class methods: realize. */
     DeviceRealize parent_realize;
+    DeviceReset parent_reset;
 
     /* Virtual attributes/methods overriden */
     void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
@@ -75,6 +78,19 @@ REG32(ESP32S3_UART_CONF1, 0x24)
     FIELD(ESP32S3_UART_CONF1, DIS_RX_DAT_OVF, 20, 1)
     FIELD(ESP32S3_UART_CONF1, TXFIFO_EMPTY_THRHD, 10, 10)
     FIELD(ESP32S3_UART_CONF1, RXFIFO_FULL_THRHD, 0, 10)
+
+/* UART_CLK_CONF: reference clock select and divider (TRM / uart_reg.h) */
+REG32(ESP32S3_UART_CLK_CONF, 0x78)
+    FIELD(ESP32S3_UART_CLK_CONF, RX_RST_CORE, 27, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, TX_RST_CORE, 26, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, RX_SCLK_EN, 25, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, TX_SCLK_EN, 24, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, RST_CORE, 23, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, SCLK_EN, 22, 1)
+    FIELD(ESP32S3_UART_CLK_CONF, SCLK_SEL, 20, 2)
+    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_NUM, 12, 8)
+    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_A, 6, 6)
+    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_B, 0, 6)
 
 REG32(ESP32S3_UART_MEM_CONF, 0x60)
     FIELD(ESP32S3_UART_MEM_CONF, MEM_FORCE_PU, 28, 1)

@@ -22,13 +22,25 @@
 #define FRC2_INT        0x2c
 #define FRC2_ALARM      0x30
 #define FRC1_MASK       0x7fffff
-#define FRC2_PRESCALER  256
+/* FRC2 divider from FRC2_CTRL[3:2], same encoding as FRC1: 0 = APB/1,
+ * 1 = APB/16, 2 and 3 = APB/256. The ESP-AT timer init writes 0x84 (APB/16). */
+static uint32_t esp8266_frc2_prescaler(Esp8266Frc1State *s)
+{
+    switch ((s->frc2_ctrl >> 2) & 3) {
+    case 0:
+        return 1;
+    case 1:
+        return 16;
+    default:
+        return 256;
+    }
+}
 
-/* Current FRC2 value without the LOAD offset (APB/256 ticks since t=0). */
+/* Current FRC2 value without the LOAD offset (APB/prescaler ticks since t=0). */
 static uint32_t esp8266_frc2_ticks(Esp8266Frc1State *s, uint64_t now)
 {
-    return (uint32_t)muldiv64(now, s->apb_freq / FRC2_PRESCALER,
-                              NANOSECONDS_PER_SECOND);
+    return (uint32_t)muldiv64(now, s->apb_freq,
+                              NANOSECONDS_PER_SECOND * esp8266_frc2_prescaler(s));
 }
 
 static uint32_t esp8266_frc2_count(Esp8266Frc1State *s, uint64_t now)
@@ -52,7 +64,7 @@ static void esp8266_frc2_arm(Esp8266Frc1State *s)
         delta = 1;
     }
     timer_mod(&s->frc2_timer,
-              now + muldiv64((uint64_t)delta * FRC2_PRESCALER,
+              now + muldiv64((uint64_t)delta * esp8266_frc2_prescaler(s),
                              NANOSECONDS_PER_SECOND, s->apb_freq));
 }
 
@@ -184,9 +196,16 @@ static void esp8266_frc1_write(void *opaque, hwaddr addr, uint64_t value,
         esp8266_frc2_arm(s);
         break;
     }
-    case FRC2_CTRL:
+    case FRC2_CTRL: {
+        /* Changing the divider must not jump the count: rebase the offset
+         * against the new rate, then re-arm the alarm at the new rate. */
+        uint64_t now = getQemu_ns();
+        uint32_t count = esp8266_frc2_count(s, now);
         s->frc2_ctrl = value;
+        s->frc2_offset = count - esp8266_frc2_ticks(s, now);
+        esp8266_frc2_arm(s);
         break;
+    }
     case FRC2_INT:
         s->frc2_int_pending = false;
         qemu_irq_lower(s->irq2);
@@ -195,7 +214,7 @@ static void esp8266_frc1_write(void *opaque, hwaddr addr, uint64_t value,
         s->frc2_alarm = value;
         s->frc2_alarm_armed = true;
         esp8266_frc2_arm(s);
-        qemu_log_mask(LOG_UNIMP, "esp8266-frc2: alarm=0x%08x ctrl=0x%02x\n",
+        qemu_log_mask(LOG_ESP_IRQ, "esp8266-frc2: alarm=0x%08x ctrl=0x%02x\n",
                       s->frc2_alarm, s->frc2_ctrl);
         break;
     default:
@@ -210,6 +229,25 @@ static const MemoryRegionOps esp8266_frc1_ops = {
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
 };
+
+/* APB clock changed: keep the FRC1 count and the FRC2 count at the moment of
+ * the change, then continue counting at the new rate. */
+static void esp8266_frc_apb_changed(void *opaque, uint32_t apb_hz)
+{
+    Esp8266Frc1State *s = ESP8266_FRC1(opaque);
+    uint64_t now = getQemu_ns();
+    uint32_t frc1_count = esp8266_frc1_count(s, now);     /* old rate */
+    uint32_t frc2_count = esp8266_frc2_count(s, now);     /* old rate */
+
+    s->apb_freq = apb_hz;
+
+    if (s->enabled && timer_pending(&s->timer)) {
+        esp8266_frc1_arm(s, frc1_count ? frc1_count : 1);
+    }
+
+    s->frc2_offset = frc2_count - esp8266_frc2_ticks(s, now);
+    esp8266_frc2_arm(s);
+}
 
 static void esp8266_frc1_reset(DeviceState *dev)
 {
@@ -246,13 +284,21 @@ static void esp8266_frc1_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq2);
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, esp8266_frc1_cb, s);
     timer_init_ns(&s->frc2_timer, QEMU_CLOCK_VIRTUAL, esp8266_frc2_cb, s);
-    s->apb_freq = 80000000;
+    s->apb_freq = simuGetApbFreq();
+    simuApbFreqRegister(esp8266_frc_apb_changed, s);
+}
+
+static void esp8266_frc1_finalize(Object *obj)
+{
+    Esp8266Frc1State *s = ESP8266_FRC1(obj);
+
+    simuApbFreqUnregister(esp8266_frc_apb_changed, s);
 }
 
 static void esp8266_frc1_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    dc->legacy_reset = esp8266_frc1_reset;
+    device_class_set_legacy_reset(dc, esp8266_frc1_reset);
 }
 
 static const TypeInfo esp8266_frc1_info = {
@@ -260,6 +306,7 @@ static const TypeInfo esp8266_frc1_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(Esp8266Frc1State),
     .instance_init = esp8266_frc1_init,
+    .instance_finalize = esp8266_frc1_finalize,
     .class_init = esp8266_frc1_class_init,
 };
 

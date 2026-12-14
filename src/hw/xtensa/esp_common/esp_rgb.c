@@ -326,7 +326,7 @@ static void esp_rgb_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp_rgb_reset;
+    device_class_set_legacy_reset(dc, esp_rgb_reset);
     dc->realize = esp_rgb_realize;
 }
 

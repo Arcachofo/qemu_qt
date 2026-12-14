@@ -344,7 +344,7 @@ static void esp32c3_xts_aes_class_init(ObjectClass *klass, void *data)
     ESP32C3XtsAesClass* esp32c3_xts_aes = ESP32C3_XTS_AES_CLASS(klass);
 
     dc->realize = esp32c3_xts_aes_realize;
-    dc->legacy_reset = esp32c3_xts_aes_reset;
+    device_class_set_legacy_reset(dc, esp32c3_xts_aes_reset);
 
     esp32c3_xts_aes->is_ciphertext_spi_visible = esp32c3_xts_aes_is_ciphertext_spi_visible;
     esp32c3_xts_aes->is_flash_enc_enabled = esp32c3_xts_aes_is_flash_enc_enabled;

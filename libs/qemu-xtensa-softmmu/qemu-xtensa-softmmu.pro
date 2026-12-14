@@ -23,7 +23,6 @@ contains(CONFIG, esp32_spi_debug) {
     DEFINES += ESP32_SPI_DEBUG
 }
 
-
 INCLUDEPATH += \
     $$PWD/../../src/build \
     $$PWD/../../src/build/.. \
@@ -130,6 +129,7 @@ SOURCES += \
     $$PWD/../../src/hw/xtensa/esp32/esp32_uart.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_gpio.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_i2c.c \
+    $$PWD/../../src/hw/xtensa/esp32c3/esp32c3_i2c.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_spi.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_rmt.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_frc_timer.c \
@@ -147,16 +147,20 @@ SOURCES += \
     $$PWD/../../src/hw/xtensa/esp32/esp32_rng.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_rsa.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_rtc_cntl.c \
+    $$PWD/../../src/hw/xtensa/esp32/esp32_sens.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_sha.c \
     $$PWD/../../src/hw/xtensa/esp32/esp32_wifi.c \
-    $$PWD/../../src/hw/xtensa/esp32/esp32_wifi_ap.c \
-    $$PWD/../../src/hw/xtensa/esp32/esp32_wlan_packet.c \
+    $$PWD/../../src/hw/xtensa/esp_common/esp_wifi_net.c \
+    $$PWD/../../src/hw/xtensa/esp_common/esp_wifi_packet.c \
     # ESP32-S3 MCU devices
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_uart.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_gdma.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_gpio.c \
+    $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_i2c.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_spi.c \
+    $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_gp_spi.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_systimer.c \
+    $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_wifi.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_efuse.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_aes.c \
     $$PWD/../../src/hw/xtensa/esp32s3/esp32s3_cache.c \
@@ -174,6 +178,13 @@ SOURCES += \
     # ESP8266 MCU devices
     $$PWD/../../src/hw/xtensa/esp8266/esp8266_gpio.c \
     $$PWD/../../src/hw/xtensa/esp8266/esp8266_frc1.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_iomux.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_rtc.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_i2c.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_dport.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_spi.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_hspi.c \
+    $$PWD/../../src/hw/xtensa/esp8266/esp8266_wifi.c \
     $$PWD/../../src/migration/ram.c \
     $$PWD/../../src/migration/target.c \
     $$PWD/../../src/monitor/hmp-cmds-target.c \

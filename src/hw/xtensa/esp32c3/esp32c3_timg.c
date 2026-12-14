@@ -151,7 +151,7 @@ static void esp32c3_timg_rtc_cali_check_timeout(ESP32C3TimgState *s, uint32_t va
 
 static inline uint64_t esp32c3_wdt_ext_clk_frequency(ESP32C3WdtState* wdt)
 {
-    return FIELD_EX32(wdt->config0, TIMG_WDTCONFIG0, USE_XTAL) ? ESP32C3_XTAL_CLK : ESP32C3_APB_CLK;
+    return FIELD_EX32(wdt->config0, TIMG_WDTCONFIG0, USE_XTAL) ? ESP32C3_XTAL_CLK : simuGetApbFreq();
 }
 
 static inline bool esp32c3_wdt_is_writable(ESP32C3WdtState* wdt)
@@ -427,7 +427,7 @@ static void esp32c3_t0_config_update(ESP32C3T0State* t0, uint32_t value)
 
     /* Calculate the new frequency */
     const uint32_t new_divider = FIELD_EX32(value, TIMG_T0CONFIG, DIVIDER);
-    const uint64_t new_clk = FIELD_EX32(value, TIMG_T0CONFIG, USE_XTAL) ? ESP32C3_XTAL_CLK : ESP32C3_APB_CLK;
+    const uint64_t new_clk = FIELD_EX32(value, TIMG_T0CONFIG, USE_XTAL) ? ESP32C3_XTAL_CLK : simuGetApbFreq();
     const uint64_t new_freq = new_clk / new_divider;
     if (new_freq != t0->counter.frequency) {
         t0->counter.frequency = new_freq;
@@ -667,6 +667,63 @@ static const MemoryRegionOps esp32c3_timg_ops = {
 };
 
 
+/**
+ * @brief APB clock changed: rebase the running watchdog so the remaining time
+ *        to its stage alarm is kept, measured at the new rate.
+ */
+static void esp32c3_wdt_apb_rebase(ESP32C3WdtState *wdt)
+{
+    const bool counting = esp32c3_wdt_enabled(wdt) && timer_pending(&wdt->counter.timer);
+    int64_t remaining = 0;
+
+    if (counting) {
+        /* Flush the elapsed ticks at the old frequency first */
+        const int64_t elapsed = esp32c3_virtual_counter_update(&wdt->counter);
+        remaining = (int64_t) wdt->stage[wdt->current_stage] - elapsed;
+    }
+
+    wdt->counter.frequency = esp32c3_wdt_ext_clk_frequency(wdt) / wdt->prescaler;
+
+    if (counting) {
+        if (remaining > 0) {
+            esp32c3_virtual_counter_alarm_in_ticks(&wdt->counter, remaining);
+        } else {
+            timer_del(&wdt->counter.timer);
+        }
+    }
+}
+
+/**
+ * @brief APB clock changed: rebase Timer0 (counter value and pending alarm).
+ */
+static void esp32c3_t0_apb_rebase(ESP32C3T0State *t)
+{
+    const bool counting = FIELD_EX32(t->config, TIMG_T0CONFIG, EN) ? true : false;
+    const uint64_t clk = FIELD_EX32(t->config, TIMG_T0CONFIG, USE_XTAL) ?
+                         ESP32C3_XTAL_CLK : simuGetApbFreq();
+    const uint64_t divider = MAX(FIELD_EX32(t->config, TIMG_T0CONFIG, DIVIDER), 1);
+
+    /* Flush the counter at the old frequency before changing it */
+    if (counting) {
+        esp32c3_t0_update_counter(t);
+    }
+
+    t->counter.frequency = clk / divider;
+
+    /* Re-arm the alarm, its remaining ticks are now counted at the new rate */
+    if (counting) {
+        esp32c3_t0_alarm_update(t);
+    }
+}
+
+static void esp32c3_timg_apb_changed(void *opaque, uint32_t apb_hz)
+{
+    ESP32C3TimgState *s = opaque;
+
+    esp32c3_wdt_apb_rebase(&s->wdt);
+    esp32c3_t0_apb_rebase(&s->t0);
+}
+
 static void esp32c3_timg_reset(DeviceState* ts)
 {
     ESP32C3TimgState *s = ESP32C3_TIMG(ts);
@@ -726,6 +783,15 @@ static void esp32c3_timg_init(Object *obj)
 
     /* Set the initial values for the internal fields */
     esp32c3_timg_reset((DeviceState*) s);
+
+    simuApbFreqRegister(esp32c3_timg_apb_changed, s);
+}
+
+static void esp32c3_timg_finalize(Object *obj)
+{
+    ESP32C3TimgState *s = ESP32C3_TIMG(obj);
+
+    simuApbFreqUnregister(esp32c3_timg_apb_changed, s);
 }
 
 static Property esp32c3_timg_properties[] = {
@@ -737,7 +803,7 @@ static void esp32c3_timg_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32c3_timg_reset;
+    device_class_set_legacy_reset(dc, esp32c3_timg_reset);
     dc->realize = esp32c3_timg_realize;
     device_class_set_props(dc, esp32c3_timg_properties);
 }
@@ -747,6 +813,7 @@ static const TypeInfo esp32c3_timg_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ESP32C3TimgState),
     .instance_init = esp32c3_timg_init,
+    .instance_finalize = esp32c3_timg_finalize,
     .class_init = esp32c3_timg_class_init
 };
 

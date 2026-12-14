@@ -679,7 +679,7 @@ static void esp32c3_wifi_class_init(ObjectClass *klass, void *data)
 
     dc->realize = esp32c3_wifi_realize;
     dc->unrealize = esp32c3_wifi_unrealize;
-    dc->legacy_reset = esp32c3_wifi_reset;
+    device_class_set_legacy_reset(dc, esp32c3_wifi_reset);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     dc->desc = "ESP32-C3 Wi-Fi MAC";
     device_class_set_props(dc, esp32c3_wifi_properties);

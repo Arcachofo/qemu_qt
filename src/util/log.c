@@ -503,6 +503,18 @@ const QEMULogItem qemu_log_items[] = {
       "open a separate log file per thread; filename must contain '%d'" },
     { CPU_LOG_TB_VPU, "vpu",
       "include VPU registers in the 'cpu' logging" },
+    { LOG_ESP_INIT, "esp-init",
+      "Espressif models: startup and configuration messages" },
+    { LOG_ESP_MMIO, "esp-mmio",
+      "Espressif models: peripheral register read/write traces" },
+    { LOG_ESP_IRQ, "esp-irq",
+      "Espressif models: interrupt raise/clear and timer traces" },
+    { LOG_ESP_WIFI, "esp-wifi",
+      "Espressif models: Wi-Fi RX/TX frame, LMAC and probe traces" },
+    { LOG_ESP_SCAN, "esp-scan",
+      "Espressif models: Wi-Fi scan channel and mode changes" },
+    { LOG_ESP_XTENSA, "esp-xtensa",
+      "Espressif models: per-instruction SDK function and INTENABLE traces" },
     { 0, NULL, NULL },
 };
 

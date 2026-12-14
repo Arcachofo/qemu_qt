@@ -1103,6 +1103,15 @@ static void decode_qio_read_cmd(Flash *s)
     /* Dummy cycles modeled with bytes writes instead of bits */
     switch (get_man(s)) {
     case MAN_WINBOND:
+        /*
+         * Winbond W25Q Fast Read Quad I/O (0xEB), W25Q32BV datasheet:
+         * after the address, the mode bits M7-0 take 2 clocks and the dummy
+         * phase takes 4 clocks, all on the four IO lines. That is 6 clocks =
+         * 24 bits = 3 bytes of quad-line transfer.
+         */
+        s->needed_bytes += WINBOND_CONTINUOUS_READ_MODE_CMD_LEN;
+        s->needed_bytes += 2;
+        break;
     case MAN_GIGADEVICE:
         s->needed_bytes += WINBOND_CONTINUOUS_READ_MODE_CMD_LEN;
         s->needed_bytes += 4;

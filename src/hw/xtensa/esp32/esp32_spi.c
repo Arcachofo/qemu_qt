@@ -10,6 +10,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "sysemu/sysemu.h"
 #include "hw/hw.h"
@@ -83,7 +84,7 @@ static void write_clk_reg( Esp32SpiState* s, uint64_t value )
 {
     uint32_t CLKDIV_PRE = (value & 0x7FFC0000) >> 18; // bits 18 to 30
     uint32_t CLKCNT_N   = (value & 0x0003F000) >> 12; // bits 12 to 17
-    uint32_t apb_freq = esp32_soc_get_apb_freq();
+    uint32_t apb_freq = simuGetApbFreq();
     if( apb_freq == 0 ) return;
 
     uint64_t apb_cycles = (uint64_t)(CLKDIV_PRE + 1) * (CLKCNT_N + 1);
@@ -195,6 +196,12 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
 
 static void esp32_spi_transaction( Esp32SpiState *s, Esp32SpiTransaction *t )
 {
+#define ESP32_SPI_TXN_DEBUG 0
+#if ESP32_SPI_TXN_DEBUG
+    info_report("[SPI%d] TXN cmd=0x%x cmd_bytes=%d addr=0x%x addr_bytes=%d tx=%d rx=%d",
+                s->number, t->cmd, t->cmd_bytes, t->addr, t->addr_bytes,
+                t->data_tx_bytes, t->data_rx_bytes);
+#endif
     esp32_spi_cs_set( s, 0 );
     esp32_spi_txrx_buffer( s, &t->cmd , t->cmd_bytes, 0 );
     esp32_spi_txrx_buffer( s, &t->addr, t->addr_bytes, 0 );
@@ -393,7 +400,7 @@ static void esp32_spi_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_spi_reset;
+    device_class_set_legacy_reset(dc, esp32_spi_reset);
     dc->realize = esp32_spi_realize;
     device_class_set_props(dc, esp32_spi_properties);
 }

@@ -130,7 +130,7 @@ static void esp32s3_intmatrix_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32s3_intmatrix_reset;
+    device_class_set_legacy_reset(dc, esp32s3_intmatrix_reset);
     dc->realize = esp32s3_intmatrix_realize;
     device_class_set_props(dc, esp32s3_intmatrix_properties);
 }

@@ -23,12 +23,14 @@ typedef struct Esp32GpioState {
     MemoryRegion iomem;
     qemu_irq irq;
     uint32_t gpio_out;
+    uint32_t gpio_out1;      // Second bank: pads 32-39
     uint32_t strap_mode;
     uint32_t gpio_in[2];
     uint32_t gpio_status[2];
     uint32_t gpio_pcpu_int[2];
     uint32_t gpio_acpu_int[2];
     uint32_t gpio_enable;
+    uint32_t gpio_enable1;   // Second bank: pads 32-39
     uint32_t gpio_pin[40];
     uint32_t gpio_in_sel[256];
     uint32_t gpio_out_sel[256];

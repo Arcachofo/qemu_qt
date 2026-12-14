@@ -55,6 +55,15 @@ static bool icount_sleep = true;
 #define ICOUNT_DIAGNOSTICS 0
 #endif
 
+/* Set when icount_start_warp_timer() drops a warp because of a SimulIDE spin */
+static int m_warpSkipped;
+
+/* Returns true once after a warp was dropped by the spin gate */
+bool icount_take_skipped_warp(void)
+{
+    return qatomic_xchg(&m_warpSkipped, 0) != 0;
+}
+
 /* Do not count executed instructions */
 ICountMode use_icount = ICOUNT_DISABLED;
 
@@ -90,11 +99,20 @@ double icount_get_ps_per_inst(void)
     return value;
 }
 
+static int64_t icount_get_ns_locked(void);
+
 void icount_set_ps_per_inst(double value)
 {
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
-    ps_per_inst = value;
+    if (value != ps_per_inst) {
+        /*
+         * Convert the instructions executed so far at the old rate, so that
+         * the new rate only applies to instructions executed from now on.
+         */
+        icount_get_ns_locked();
+        ps_per_inst = value;
+    }
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                          &timers_state.vm_clock_lock);
 }
@@ -205,7 +223,7 @@ static int64_t icount_get_raw_locked(void)
 
 static int64_t icount_get_ns_locked(void) // -------------------------------------------
 {
-static double lastTime = 0;
+static double lastTime = 1;
 static int64_t lastIcount = 0;
 #if ICOUNT_DIAGNOSTICS
 static int lastTimeWriterTid;
@@ -450,6 +468,14 @@ void icount_start_warp_timer(void)
      * do not fire, so computing the deadline does not make sense.
      */
     if( !runstate_is_running()) return;
+
+    /* Never advance virtual time while QEMU waits for SimulIDE (handshake
+     * spin): SimulIDE sees the time frozen at the request instant.
+     * Remember the dropped warp so simuSpinEnd() can wake the main loop. */
+    if( simuSpinActive() ) {
+        m_warpSkipped = 1;
+        return;
+    }
 
     if( replay_mode == REPLAY_MODE_PLAY)
     {

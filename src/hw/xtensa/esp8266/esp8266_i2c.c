@@ -25,7 +25,7 @@ static uint64_t esp8266_i2c_read(void *opaque, hwaddr addr, unsigned size)
 
     uint32_t count = ++s->access_count[addr / 4];
     if (count <= 4 || (count & (count - 1)) == 0) {
-        qemu_log_mask(LOG_UNIMP,
+        qemu_log_mask(LOG_ESP_MMIO,
                       "esp8266-i2c: read addr=0x%02" HWADDR_PRIx
                       " size=%u value=0x%08x count=%u pc=0x%08" PRIx64 "\n",
                       addr, size, value, count,
@@ -36,8 +36,7 @@ static uint64_t esp8266_i2c_read(void *opaque, hwaddr addr, unsigned size)
     return value;
 }
 
-static void esp8266_i2c_write(void *opaque, hwaddr addr, uint64_t value,
-                              unsigned size)
+static void esp8266_i2c_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Esp8266I2CState *s = ESP8266_I2C(opaque);
     if( size != 4 || (addr & 3) || addr / 4 >= ARRAY_SIZE(s->reg) )
@@ -59,12 +58,17 @@ static void esp8266_i2c_write(void *opaque, hwaddr addr, uint64_t value,
     } else {
         data = s->device_reg[block][reg];
     }
-    reg_value &= ~(BIT(25) | (0xffu << 16));
-    reg_value |= BIT(24) | ((uint32_t)data << 16);
+    /* Transactions complete synchronously. Busy (bits 25/26) always reads
+     * back clear. Bit 24 reads back set after a write-start, which is the
+     * "done" flag polled by the application for host 0x4c. */
+    reg_value &= ~(BIT(24) | BIT(25) | BIT(26) | (0xffu << 16));
+    if (value & BIT(24)) {
+        reg_value |= BIT(24);
+    }
+    reg_value |= ((uint32_t)data << 16);
     s->reg[addr / 4] = reg_value;
     s->access_count[addr / 4]++;
-    qemu_log_mask(LOG_UNIMP,
-                  "esp8266-i2c: write addr=0x%02" HWADDR_PRIx
+    qemu_log_mask(LOG_ESP_MMIO, "esp8266-i2c: write addr=0x%02" HWADDR_PRIx
                   " size=%u value=0x%08" PRIx64 "\n",
                   addr, size, value);
 }

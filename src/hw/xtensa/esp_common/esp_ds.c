@@ -455,7 +455,7 @@ static void esp_ds_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = esp_ds_realize;
-    dc->legacy_reset = esp_ds_reset;
+    device_class_set_legacy_reset(dc, esp_ds_reset);
 }
 
 static const TypeInfo esp_ds_info = {

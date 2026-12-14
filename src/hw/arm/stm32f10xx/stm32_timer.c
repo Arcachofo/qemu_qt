@@ -32,6 +32,7 @@
 #include "sysemu/sysemu.h"
 #include "hw/irq.h"
 #include "hw/ptimer.h"
+#include "sysemu/cpu-timers.h"
 
 #include "system/simuliface.h"
 
@@ -168,13 +169,6 @@ static inline void Stm32_channel_setPin( Stm32Channel* ch, bool state )
 
     //printf("Stm32_channel_setPin %i %lu\n", data, addr );
     writeReg( addr, data );
-
-    /// m_arena->simuAction = ARM_ALT_OUT;
-    /// m_arena->data16 = state;   // 1 bit per pin: 1 = High
-    /// m_arena->data8  = ch->ioPort;  // We have to send Port number, PortA = 1
-    /// m_arena->mask8  = ch->ioPin;
-
-    /// doAction();
 }
 
 static inline void Stm32_channel_drive( Stm32Channel* ch, bool state )
@@ -239,7 +233,7 @@ static void Stm32_channel_ovf_event( Stm32Channel* ch )
 
     if( nextTime_ns == 0 ) return;
 
-    double time = getQemu_ps();
+    double time = icount_get_ps(); //getQemu_ps();
     time = time/1000 +  nextTime_ns;
     timer_mod_ns( &ch->match_timer, time );    // Schedule next match event
 

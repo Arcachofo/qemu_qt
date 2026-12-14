@@ -404,7 +404,7 @@ static void esp32_wifi_class_init(ObjectClass *klass, void *data)
 
     dc->realize = esp32_wifi_realize;
     dc->unrealize = esp32_wifi_unrealize;
-    dc->legacy_reset = esp32_wifi_reset;
+    device_class_set_legacy_reset(dc, esp32_wifi_reset);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     dc->desc = "Esp32 WiFi";
     device_class_set_props(dc, esp32_wifi_properties);

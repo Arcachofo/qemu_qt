@@ -60,6 +60,10 @@ typedef struct ESP32C3ClockState {
     uint32_t sys_ext_dev_enc_dec_ctrl;
     uint32_t wifi_clk_en;
     uint32_t wifi_rst_en;
+
+    /* Last CPU/APB frequency reported to SimulIDE, 0 = not yet reported */
+    uint32_t cpu_freq_hz;
+    uint32_t apb_freq_hz;
 } ESP32C3ClockState;
 
 typedef struct ESP32C3ClockClass {

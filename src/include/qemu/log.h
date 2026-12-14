@@ -38,6 +38,14 @@ bool qemu_log_separate(void);
 #define CPU_LOG_TB_VPU     (1 << 21)
 #define LOG_TB_OP_PLUGIN   (1 << 22)
 
+/* Espressif model debug categories (optional, enabled with -d <name>). */
+#define LOG_ESP_INIT       (1 << 23)  /* startup and configuration messages */
+#define LOG_ESP_MMIO       (1 << 24)  /* peripheral register read/write */
+#define LOG_ESP_IRQ        (1 << 25)  /* interrupt raise/clear, timers */
+#define LOG_ESP_WIFI       (1 << 26)  /* RX/TX frames, LMAC, probe responses */
+#define LOG_ESP_SCAN       (1 << 27)  /* scan channel and mode changes */
+#define LOG_ESP_XTENSA     (1 << 28)  /* per-instruction SDK function traces */
+
 /* Lock/unlock output. */
 
 FILE *qemu_log_trylock(void) G_GNUC_WARN_UNUSED_RESULT;

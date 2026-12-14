@@ -196,7 +196,7 @@ static void esp_hmac_class_init(ObjectClass *klass, void *data)
     ESPHmacClass* esp_hmac = ESP_HMAC_CLASS(klass);
 
     dc->realize = esp_hmac_realize;
-    dc->legacy_reset = esp_hmac_reset;
+    device_class_set_legacy_reset(dc, esp_hmac_reset);
 
     esp_hmac->hmac_update = esp_hmac_update;
     esp_hmac->hmac_finish = esp_hmac_finish;

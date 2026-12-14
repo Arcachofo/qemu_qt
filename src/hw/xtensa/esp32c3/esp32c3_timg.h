@@ -32,7 +32,6 @@
 /**
  * And their associated frequencies
  */
-#define ESP32C3_APB_CLK             80000000UL
 #define ESP32C3_XTAL_CLK            40000000UL
 #define ESP32C3_RC_SLOW_FREQ        136000
 #define ESP32C3_RC_FAST_FREQ        17500000

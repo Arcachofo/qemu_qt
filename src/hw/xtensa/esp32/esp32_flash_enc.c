@@ -209,10 +209,10 @@ static void esp32_flash_encryption_on_efuse_update(void *opaque, int n,
     s->efuse_encrypt_enabled = (ctpop32(efuse->efuse_rd.blk0_d0.flash_crypt_cnt) % 2) == 1;
     uint32_t flash_crypt_config = efuse->efuse_rd.blk0_d5.flash_crypt_config;
     if (s->efuse_encrypt_enabled && flash_crypt_config != 0xf) {
-        qemu_log("%s: Unsupported value of flash_crypt_config: 0x%x\n", __func__, flash_crypt_config);
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: Unsupported value of flash_crypt_config: 0x%x\n", __func__, flash_crypt_config);
     }
     if (efuse->efuse_rd.blk0_d6.coding_scheme != 0) {
-        qemu_log("%s: Unsupported value of coding_scheme: 0x%x\n",
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: Unsupported value of coding_scheme: 0x%x\n",
                  __func__, efuse->efuse_rd.blk0_d6.coding_scheme);
     }
     /* Copy the key */
@@ -252,7 +252,7 @@ static void esp32_flash_encryption_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_flash_encryption_reset;
+    device_class_set_legacy_reset(dc, esp32_flash_encryption_reset);
 }
 
 static const TypeInfo esp32_flash_encryption_info = {

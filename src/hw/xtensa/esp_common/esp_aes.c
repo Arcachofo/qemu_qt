@@ -452,7 +452,7 @@ static void esp_aes_class_init(ObjectClass *klass, void *data)
     ESPAesClass* esp_aes = ESP_AES_CLASS(klass);
 
     dc->realize = esp_aes_realize;
-    dc->legacy_reset = esp_aes_reset;
+    device_class_set_legacy_reset(dc, esp_aes_reset);
 
     esp_aes->aes_block_start = aes_block_start;
 }

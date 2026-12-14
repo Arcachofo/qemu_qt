@@ -611,7 +611,7 @@ static void esp_systimer_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ESPSysTimerClass *class = ESP_SYSTIMER_CLASS(klass);
 
-    dc->legacy_reset = esp_systimer_reset;
+    device_class_set_legacy_reset(dc, esp_systimer_reset);
     dc->realize = esp_systimer_realize;
 
     class->comparators_reprogram = esp_systimer_comparator_reprogram_all;

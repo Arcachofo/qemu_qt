@@ -28,6 +28,10 @@ struct Esp8266WdevState {
     MemoryRegion rf;
     MemoryRegion phy;
     uint32_t reg[0x4000];
+    /* Extint carrying the WDEV line, chosen on the first guest WDEV write
+     * (guest code, so the firmware image is mapped). */
+    bool irq_route_set;
+    int irq_index;
     uint32_t access_count[0x4000];
     uint32_t rf_reg[0x40];
     uint32_t rf_access_count[0x40];
@@ -54,6 +58,8 @@ struct Esp8266WifiState {
     struct Esp8266MachineState *ms;
     uint32_t rx_pos;      /* MAC-side RX DMA position (lldesc via +8) */
     uint32_t lmac_table;  /* SDK lmac TX queue table base (0 = not found) */
+    uint32_t esf_data_off; /* ESF offset of the frame buffer pointer */
+    uint32_t esf_len_off;  /* ESF offset of u16 hdr_len, u16 body_len */
     uint32_t tx_entry;    /* LMAC table entry awaiting hardware completion */
     unsigned tx_ac;       /* hardware AC for the pending LMAC TX entry */
     uint32_t tx_pending_entry[ESP8266_WIFI_TX_PENDING_MAX];
@@ -64,4 +70,5 @@ struct Esp8266WifiState {
     QEMUTimer *tx_complete_timer;
     QEMUTimer *tx_start_timer;
     bool lmac_table_searched;
+    bool esp_at_scan_layout;
 };

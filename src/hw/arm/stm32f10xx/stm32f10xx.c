@@ -92,12 +92,6 @@ struct Stm32F1xxState {
 
 Stm32F1xxState* mcu;
 
-/// typedef struct STM32Model{
-///     uint32_t oscFreq;
-///     uint32_t flashSize;
-///     uint32_t sramSize;
-/// } STM32Model_t;
-
 //Stm32Timer* stm32_get_timer( int n )
 //{
 //    n -= 1;
@@ -106,16 +100,9 @@ Stm32F1xxState* mcu;
 //    return mcu->timer[n];
 //}
 
-void setInterrupt(void)
+void setInterrupt( uint64_t irqNumber, uint64_t irqLevel )
 {
-    uint64_t irqNumber = m_arena->irqNumber;
-    uint64_t irqLevel  = m_arena->irqLevel;
-
-    m_arena->irqNumber = 0;
-    //m_arena->irqLevel  = 0;
-
     qemu_irq irq = mcu->irqs[irqNumber];
-    //printf("Qemu: setInterrupt %lu %lu\n", irqNumber, irqLevel );
     if( irq ){
         switch( irqNumber ) {
         case 37: stm32_uart_set_interrupt( mcu->uart[0], irqLevel ); break;
@@ -126,8 +113,7 @@ void setInterrupt(void)
         default: qemu_set_irq( irq, irqLevel );
         }
     }
-    else printf("Qemu: Interrupt Not found %lu\n", irqNumber );
-    //fflush( stdout );
+    else qemu_log_mask(LOG_GUEST_ERROR, "STM32: interrupt source %" PRIu64 " not found\n", irqNumber);
 }
 
 //static uint64_t stm32_ioMem_read( void *arg, hwaddr offset, unsigned size )

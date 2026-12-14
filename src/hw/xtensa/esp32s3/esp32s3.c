@@ -39,6 +39,7 @@
 #include "sysemu/cpus.h"
 #include "sysemu/runstate.h"
 #include "sysemu/blockdev.h"
+#include "qemu/option.h"
 #include "sysemu/block-backend.h"
 #include "exec/exec-all.h"
 #include "net/net.h"
@@ -139,6 +140,26 @@ static const struct MemmapEntry {
 #define ESP32S3_IOMUX_LAST_OFFSET 0xc4
 #define ESP32S3_LEDC_BRIDGE_BASE  (DR_REG_LEDC_BASE - DR_REG_UART_BASE)
 #define ESP32S3_LEDC_BRIDGE_SIZE  0x100
+
+/* SENS SAR ADC1 oneshot registers forwarded to SimulIDE (sens_reg.h offsets).
+ * SimulIDE owns the register contents: it samples the pin on START and
+ * returns DONE/DATA. SLAVE_ADDR1 is answered locally (meas_status = idle). */
+#define ESP32S3_SENS_ADC_BRIDGE_BASE   (DR_REG_SENS_BASE - DR_REG_UART_BASE)
+#define ESP32S3_SENS_ADC_MEAS1_MUX     0x10  /* SENS_SAR_MEAS1_MUX_REG */
+#define ESP32S3_SENS_ADC_MEAS1_CTRL2   0x0C  /* SENS_SAR_MEAS1_CTRL2_REG */
+#define ESP32S3_SENS_ADC_ATTEN1        0x14  /* SENS_SAR_ATTEN1_REG */
+#define ESP32S3_SENS_ADC_MEAS2_CTRL2   0x30  /* SENS_SAR_MEAS2_CTRL2_REG (ADC2) */
+#define ESP32S3_SENS_ADC_ATTEN2        0x38  /* SENS_SAR_ATTEN2_REG */
+#define ESP32S3_SENS_ADC_SLAVE_ADDR1   0x40  /* SENS_SAR_SLAVE_ADDR1_REG */
+
+static bool esp32s3_sens_adc_forwarded(hwaddr offset)
+{
+    return offset == ESP32S3_SENS_ADC_MEAS1_MUX ||
+           offset == ESP32S3_SENS_ADC_MEAS1_CTRL2 ||
+           offset == ESP32S3_SENS_ADC_ATTEN1 ||
+           offset == ESP32S3_SENS_ADC_MEAS2_CTRL2 ||
+           offset == ESP32S3_SENS_ADC_ATTEN2;
+}
 
 typedef struct Esp32s3SocState {
     /*< private >*/
@@ -297,7 +318,7 @@ static void esp32s3_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr 
 
 #define MB (1024*1024)
 
-static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk)
+static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk, const char *image_path)
 {
     DeviceState *spi_master = DEVICE(&ms->spi1);
     BusState* spi_bus = qdev_get_child_bus(spi_master, "spi");
@@ -309,8 +330,9 @@ static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk)
         case  4 * MB: flash_model = "w25q32";    break;
         case  8 * MB: flash_model = "w25q64";    break;
         case 16 * MB: flash_model = "is25lp128"; break;
-        default: error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
-            return;
+        default:
+            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported (got %" PRId64 " bytes)", image_size);
+            exit(1);
     }
 
     /* Create the SPI flash model */
@@ -321,6 +343,10 @@ static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk)
     qdev_realize(flash_dev, spi_bus, &error_fatal);
     qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0,
                                 qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
+
+    printf("[FIRMWARE] Flash image loaded OK: '%s' (%" PRId64 " bytes), SPI flash model %s\n",
+           image_path ? image_path : "<unknown>", image_size, flash_model);
+    fflush(stdout);
 }
 
 static void esp32s3_machine_init_psram(Esp32s3SocState *ms, uint32_t size_mbytes)
@@ -574,16 +600,26 @@ static uint64_t esp32s3_io_read(void *opaque, hwaddr addr, unsigned int size)
 
     if (addr >= ESP32S3_LEDC_BRIDGE_BASE &&
         addr < ESP32S3_LEDC_BRIDGE_BASE + ESP32S3_LEDC_BRIDGE_SIZE) {
-        return m_arena ? readReg(addr) : 0;
+        return readReg(addr);
     }
 
     if (addr >= ESP32S3_IOMUX_BRIDGE_BASE &&
         addr <= ESP32S3_IOMUX_BRIDGE_BASE + ESP32S3_IOMUX_LAST_OFFSET) {
-        if (size == sizeof(uint32_t) &&
-            esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE)) {
-            return m_arena ? readReg(addr) : 0;
+        if ( esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE)) {
+            return readReg(addr);
         }
         return 0;
+    }
+
+    if (addr >= ESP32S3_SENS_ADC_BRIDGE_BASE &&
+        addr < ESP32S3_SENS_ADC_BRIDGE_BASE + 0x100) {
+        hwaddr offset = addr - ESP32S3_SENS_ADC_BRIDGE_BASE;
+        if (esp32s3_sens_adc_forwarded(offset)) {
+            return readReg(addr);
+        }
+        if (offset == ESP32S3_SENS_ADC_SLAVE_ADDR1) { /* meas_status (bits 29:22) = 0: SAR ADC1 idle. */
+            return 0;
+        }
     }
 
     /* The ROM's PBUS force-test routine waits while bit 31 is set. Preserve
@@ -633,19 +669,30 @@ static void esp32s3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned
 
     if (addr >= ESP32S3_LEDC_BRIDGE_BASE &&
         addr < ESP32S3_LEDC_BRIDGE_BASE + ESP32S3_LEDC_BRIDGE_SIZE) {
-        if (m_arena) {
-            writeReg(addr, value);
-        }
+        writeReg(addr, value);
+
         return;
     }
 
     if (addr >= ESP32S3_IOMUX_BRIDGE_BASE &&
         addr <= ESP32S3_IOMUX_BRIDGE_BASE + ESP32S3_IOMUX_LAST_OFFSET) {
         if (size == sizeof(uint32_t) &&
-            esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE) && m_arena) {
+            esp32s3_iomux_offset_valid(addr - ESP32S3_IOMUX_BRIDGE_BASE) ) {
             writeReg(addr, value);
         }
         return;
+    }
+
+    if (addr >= ESP32S3_SENS_ADC_BRIDGE_BASE &&
+        addr < ESP32S3_SENS_ADC_BRIDGE_BASE + 0x100) {
+        hwaddr offset = addr - ESP32S3_SENS_ADC_BRIDGE_BASE;
+        if (esp32s3_sens_adc_forwarded(offset)) {
+            writeReg(addr, value);
+            return;
+        }
+        if (offset == ESP32S3_SENS_ADC_SLAVE_ADDR1) {
+            return; /* not modelled; meas_status stays idle */
+        }
     }
 
     esp32s3_wifi_trace_mmio("fallback", phys_addr, true, size, value);
@@ -823,12 +870,14 @@ static void esp32s3_machine_init(MachineState *machine)
 {
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
     BlockBackend* blk = NULL;
+    const char *flash_path = NULL;
     if (dinfo) {
         /* MTD was given! We need to initialize and emulate SPI flash */
-        qemu_log("Adding SPI flash device\n");
+        qemu_log_mask(LOG_ESP_INIT, "Adding SPI flash device\n");
         blk = blk_by_legacy_dinfo(dinfo);
+        flash_path = qemu_opt_get(dinfo->opts, "file");
     } else {
-        qemu_log("Not initializing SPI Flash\n");
+        qemu_log_mask(LOG_ESP_INIT, "Not initializing SPI Flash\n");
     }
 
     MemoryRegion *sys_mem = get_system_memory();
@@ -903,7 +952,7 @@ static void esp32s3_machine_init(MachineState *machine)
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->spi1), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
         if (blk) {
-            esp32s3_init_spi_flash(ss, blk);
+            esp32s3_init_spi_flash(ss, blk, flash_path);
         }
         if (machine->ram_size > 0) {
             esp32s3_machine_init_psram(ss, (uint32_t) (machine->ram_size / MiB));
@@ -1120,7 +1169,7 @@ static void esp32s3_machine_init(MachineState *machine)
         load_elf_filename = machine->firmware;
     }
     if (machine->kernel_filename) {
-        qemu_log("Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
+        qemu_log_mask(LOG_ESP_INIT, "Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
         load_elf_filename = machine->kernel_filename;
     }
 
@@ -1135,6 +1184,10 @@ static void esp32s3_machine_init(MachineState *machine)
             error_report("Error: could not load ELF file '%s'", load_elf_filename);
             exit(1);
         }
+        printf("[FIRMWARE] ELF loaded OK: '%s' (%d bytes), entry 0x%" PRIx64 "\n",
+               load_elf_filename, size, (uint64_t)elf_entry);
+        printf("[ROM] ROM not loaded: ELF firmware given (-kernel)\n");
+        fflush(stdout);
 
         if (elf_entry != XCHAL_RESET_VECTOR_PADDR) {
             // Since ROM is empty when loading elf file AND
@@ -1166,6 +1219,12 @@ static void esp32s3_machine_init(MachineState *machine)
             error_report("Error: could not load ROM binary '%s'", rom_binary);
             exit(1);
         }
+        printf("[ROM] ROM loaded OK: '%s' (%d bytes) at 0x%" PRIx64 ", CPU0\n",
+               rom_binary, size, (uint64_t)esp32s3_memmap[ESP32S3_MEMREGION_IROM].base);
+        if (blk == NULL) {
+            printf("[FIRMWARE] No firmware image: no -kernel and no MTD drive, running ROM only\n");
+        }
+        fflush(stdout);
         g_free(rom_binary);
 
         if (ESP32S3_CPU_COUNT > 1)
@@ -1181,6 +1240,9 @@ static void esp32s3_machine_init(MachineState *machine)
                 error_report("Error: could not load ROM binary '%s'", rom_binary);
                 exit(1);
             }
+            printf("[ROM] ROM loaded OK: '%s' (%d bytes) at 0x%" PRIx64 ", CPU1\n",
+                   rom_binary, size, (uint64_t)esp32s3_memmap[ESP32S3_MEMREGION_IROM].base);
+            fflush(stdout);
             g_free(rom_binary);
         }
     }
@@ -1197,7 +1259,7 @@ static ram_addr_t esp32s3_fixup_ram_size(ram_addr_t requested_size)
     else if (requested_size <= 16 * MiB ) size = 16 * MiB;
     else if (requested_size <= 32 * MiB ) size = 32 * MiB;
     else {
-        qemu_log("RAM size larger than 32 MB not supported\n");
+        qemu_log_mask(LOG_UNIMP, "RAM size larger than 32 MB not supported\n");
         size = 32 * MiB;
     }
     return size;

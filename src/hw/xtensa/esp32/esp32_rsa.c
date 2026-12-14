@@ -186,7 +186,7 @@ static void esp32_rsa_mod_mul_op(Esp32RsaState *s)
         gcry_mpi_t r = gcry_mpi_new(n_bytes * 8 + 1);
         gcry_mpi_set_bit(r, n_bytes * 8);
         if (!gcry_mpi_invm(s->cache.rinv, r, m)) {
-            qemu_log("%s: failed to calculate modulo inverse\n", __func__);
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to calculate modulo inverse\n", __func__);
             return;
         }
         s->cache.valid = true;
@@ -346,7 +346,7 @@ static void esp32_rsa_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_rsa_reset;
+    device_class_set_legacy_reset(dc, esp32_rsa_reset);
 }
 
 static const TypeInfo esp32_rsa_info = {

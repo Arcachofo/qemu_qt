@@ -264,7 +264,7 @@ static void esp32c3_cache_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32c3_cache_reset;
+    device_class_set_legacy_reset(dc, esp32c3_cache_reset);
     dc->realize = esp32c3_cache_realize;
     device_class_set_props(dc, esp32c3_cache_properties);
 }

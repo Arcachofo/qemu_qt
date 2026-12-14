@@ -15,5 +15,7 @@ typedef struct Esp8266GpioState {
     uint32_t gpio_enable;
     uint32_t gpio_in;
     uint32_t gpio_status;
-    uint32_t user_entry;
+    uint32_t gpio_pin[16];
 } Esp8266GpioState;
+
+void esp8266_gpio_set_input(Esp8266GpioState *s, uint32_t value);

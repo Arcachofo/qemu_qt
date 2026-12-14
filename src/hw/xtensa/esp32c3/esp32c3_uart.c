@@ -21,7 +21,6 @@
 #include "hw/xtensa/esp32c3/esp32c3_uart.h"
 #include "system/simuliface.h"
 
-#define ESP32C3_UART_APB_HZ 80000000U
 #define ESP32C3_UART_DATE_VALUE 0x02008270U
 #define ESP32C3_UART_ID_VALUE 0x00000500U
 
@@ -52,14 +51,56 @@ static void esp32c3_uart_update_frame_time(ESP32C3UARTState *s)
                            ((uint64_t)bit_time_ns * frame_half_bits) / 2);
 }
 
-static void esp32c3_uart_update_baud(ESP32C3UARTState *s)
+/* Reference clock from UART_CLK_CONF: 1 = APB, 2 = RC_FAST, 3 = XTAL
+ * (ESP-IDF uart_ll_set_sclk). Divider is (DIV_NUM+1) + DIV_A/DIV_B. */
+#define ESP32C3_UART_XTAL_HZ     40000000U
+#define ESP32C3_UART_RC_FAST_HZ  17500000U
+#define ESP32C3_UART_CLK_CONF_RESET \
+    (FIELD_DP32(0, ESP32C3_UART_CLK_CONF, SCLK_SEL, 3) | \
+     FIELD_DP32(0, ESP32C3_UART_CLK_CONF, SCLK_DIV_NUM, 1) | \
+     FIELD_DP32(0, ESP32C3_UART_CLK_CONF, SCLK_EN, 1))
+
+static uint32_t esp32c3_uart_calc_baud(ESP32C3UARTState *s)
 {
     uint32_t clkdiv = s->regs[R_ESP32C3_UART_CLKDIV];
     uint32_t divider = FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV) * 16 +
                        FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
-    uint32_t baud = divider ? (uint32_t)(((uint64_t)s->clock_hz * 16) / divider)
-                            : 115200;
-    uint32_t bit_time_ns;
+    uint32_t clk_conf = s->regs[R_ESP32C3_UART_CLK_CONF];
+    uint64_t src_hz;
+    uint64_t num;
+    uint64_t den = 1;
+    uint32_t div_a, div_b;
+
+    if (!divider) {
+        return 115200;
+    }
+
+    switch (FIELD_EX32(clk_conf, ESP32C3_UART_CLK_CONF, SCLK_SEL)) {
+    case 2:
+        src_hz = ESP32C3_UART_RC_FAST_HZ;
+        break;
+    case 3:
+        src_hz = ESP32C3_UART_XTAL_HZ;
+        break;
+    default:
+        src_hz = s->clock_hz;
+        break;
+    }
+
+    num = FIELD_EX32(clk_conf, ESP32C3_UART_CLK_CONF, SCLK_DIV_NUM) + 1;
+    div_a = FIELD_EX32(clk_conf, ESP32C3_UART_CLK_CONF, SCLK_DIV_A);
+    div_b = FIELD_EX32(clk_conf, ESP32C3_UART_CLK_CONF, SCLK_DIV_B);
+    if (div_b) {
+        num = num * div_b + div_a;
+        den = div_b;
+    }
+
+    return (uint32_t)((src_hz * 16 * den) / ((uint64_t)divider * num));
+}
+
+static void esp32c3_uart_update_baud(ESP32C3UARTState *s)
+{
+    uint32_t baud = esp32c3_uart_calc_baud(s);
     bool baud_changed;
 
     if (!baud) {
@@ -67,14 +108,13 @@ static void esp32c3_uart_update_baud(ESP32C3UARTState *s)
     }
     baud_changed = baud != s->baud_rate;
     s->baud_rate = baud;
-    bit_time_ns = MAX(1U, NANOSECONDS_PER_SECOND / baud);
     esp32c3_uart_update_frame_time(s);
 
-    /* SimulIDE's UART endpoint accepts the bit period at CLKDIV's bridge
-     * address; the guest still reads/writes the actual C3 divider register. */
-    if (m_arena && baud_changed) {
+    /* SimulIDE takes the baud rate itself at CLKDIV's bridge address; the
+     * guest still reads/writes the actual C3 divider register. */
+    if ( baud_changed) {
         uint64_t base = s->iomem.addr & 0x000fffff;
-        writeReg(base + A_ESP32C3_UART_CLKDIV, bit_time_ns);
+        writeReg(base + A_ESP32C3_UART_CLKDIV, baud);
     }
 }
 
@@ -142,12 +182,11 @@ static void esp32c3_uart_start_tx(ESP32C3UARTState *s)
     }
 
     s->tx_busy = true;
-    if (m_arena) {
-        uint64_t base = s->iomem.addr & 0x000fffff;
-        writeReg(base + A_ESP32C3_UART_FIFO, fifo8_peek(&s->tx_fifo));
-    }
-    timer_mod_ns(&s->tx_timer, getQemu_ns() +
-                               MAX(s->frame_time_ns, 1));
+
+    uint64_t base = s->iomem.addr & 0x000fffff;
+    writeReg(base + A_ESP32C3_UART_FIFO, fifo8_peek(&s->tx_fifo));
+
+    timer_mod_ns(&s->tx_timer, getQemu_ns() + MAX(s->frame_time_ns, 1));
 }
 
 static uint32_t esp32c3_uart_fifo_status(Fifo8 *fifo)
@@ -266,6 +305,10 @@ static void esp32c3_uart_write(void *opaque, hwaddr addr,
         esp32c3_uart_update_baud(s);
         esp32c3_uart_set_rx_timeout(s);
         break;
+    case A_ESP32C3_UART_CLK_CONF:
+        s->regs[R_ESP32C3_UART_CLK_CONF] = data;
+        esp32c3_uart_update_baud(s);
+        break;
     case A_ESP32C3_UART_CONF0:
         s->regs[R_ESP32C3_UART_CONF0] = data &
             ~(R_ESP32C3_UART_CONF0_RXFIFO_RST_MASK |
@@ -290,10 +333,10 @@ static void esp32c3_uart_write(void *opaque, hwaddr addr,
             s->regs[R_ESP32C3_UART_RXD_CNT] = 0;
         }
         esp32c3_uart_update_frame_time(s);
-        if (m_arena) {
-            uint64_t base = s->iomem.addr & 0x000fffff;
-            writeReg(base + addr, data);
-        }
+
+        uint64_t base = s->iomem.addr & 0x000fffff;
+        writeReg(base + addr, data);
+
         break;
     case A_ESP32C3_UART_CONF1:
         s->regs[R_ESP32C3_UART_CONF1] = data;
@@ -357,6 +400,15 @@ static void esp32c3_uart_rx_timeout_timer_cb(void *opaque)
     }
 }
 
+/* APB clock changed: follow it so the baud rate tracks the CPU/APB setting. */
+static void esp32c3_uart_apb_changed(void *opaque, uint32_t apb_hz)
+{
+    ESP32C3UARTState *s = ESP32C3_UART(opaque);
+
+    s->clock_hz = apb_hz;
+    esp32c3_uart_update_baud(s);
+}
+
 static void esp32c3_uart_reset(DeviceState *dev)
 {
     ESP32C3UARTState *s = ESP32C3_UART(dev);
@@ -367,6 +419,7 @@ static void esp32c3_uart_reset(DeviceState *dev)
     timer_del(&s->tx_timer);
     timer_del(&s->rx_timeout_timer);
 
+    s->regs[R_ESP32C3_UART_CLK_CONF] = ESP32C3_UART_CLK_CONF_RESET;
     s->regs[R_ESP32C3_UART_CLKDIV] = 0x2b6;
     s->regs[R_ESP32C3_UART_CONF0] = (1 << 4) | (3 << 2);
     s->regs[R_ESP32C3_UART_CONF1] = (0x60 << 9) | 0x60;
@@ -378,8 +431,9 @@ static void esp32c3_uart_reset(DeviceState *dev)
     s->rx_timeout = false;
     s->tx_busy = false;
     s->tx_done = false;
-    s->clock_hz = ESP32C3_UART_APB_HZ;
-    s->baud_rate = 115200;
+    s->clock_hz = simuGetApbFreq();
+    /* Cache the reset rate without a SimulIDE write (same as the S3 reset) */
+    s->baud_rate = esp32c3_uart_calc_baud(s);
     esp32c3_uart_update_frame_time(s);
     esp32c3_uart_update_irq(s);
 }
@@ -395,6 +449,7 @@ static void esp32c3_uart_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     fifo8_create(&s->tx_fifo, ESP32C3_UART_FIFO_LENGTH);
     fifo8_create(&s->rx_fifo, ESP32C3_UART_FIFO_LENGTH);
+    simuApbFreqRegister(esp32c3_uart_apb_changed, s);
     timer_init_ns(&s->tx_timer, QEMU_CLOCK_VIRTUAL,
                   esp32c3_uart_tx_timer_cb, s);
     timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL,
@@ -402,11 +457,18 @@ static void esp32c3_uart_init(Object *obj)
     esp32c3_uart_reset(DEVICE(obj));
 }
 
+static void esp32c3_uart_finalize(Object *obj)
+{
+    ESP32C3UARTState *s = ESP32C3_UART(obj);
+
+    simuApbFreqUnregister(esp32c3_uart_apb_changed, s);
+}
+
 static void esp32c3_uart_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32c3_uart_reset;
+    device_class_set_legacy_reset(dc, esp32c3_uart_reset);
 }
 
 static const TypeInfo esp32c3_uart_info = {
@@ -414,6 +476,7 @@ static const TypeInfo esp32c3_uart_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ESP32C3UARTState),
     .instance_init = esp32c3_uart_init,
+    .instance_finalize = esp32c3_uart_finalize,
     .class_init = esp32c3_uart_class_init,
 };
 

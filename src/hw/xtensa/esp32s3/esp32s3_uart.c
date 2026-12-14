@@ -18,9 +18,69 @@
 #include "hw/irq.h"
 #include "hw/xtensa/esp32s3/esp32s3_uart.h"
 #include "hw/xtensa/esp32s3/esp32s3_rtc_cntl.h"
+#include "system/simuliface.h"
 
 #define ESP32_UART_AUTOBAUD A_UART_AUTOBAUD
 #define ESP32_UART_CONF1    A_UART_CONF1
+
+/* Source clock frequencies, from the ESP-IDF S3 clk_tree_defs.h */
+#define ESP32S3_UART_XTAL_HZ     40000000U
+#define ESP32S3_UART_RC_FAST_HZ  17500000U
+
+/* Reset value of UART_CLK_CONF: SCLK_SEL=XTAL(3), SCLK_DIV_NUM=1, enables set */
+#define ESP32S3_UART_CLK_CONF_RESET \
+    (FIELD_DP32(0, ESP32S3_UART_CLK_CONF, SCLK_SEL, 3) | \
+     FIELD_DP32(0, ESP32S3_UART_CLK_CONF, SCLK_DIV_NUM, 1) | \
+     FIELD_DP32(0, ESP32S3_UART_CLK_CONF, SCLK_EN, 1) | \
+     FIELD_DP32(0, ESP32S3_UART_CLK_CONF, TX_SCLK_EN, 1) | \
+     FIELD_DP32(0, ESP32S3_UART_CLK_CONF, RX_SCLK_EN, 1))
+
+/* Reference clock from UART_CLK_CONF. Fractional divider is
+ * (SCLK_DIV_NUM + 1) + SCLK_DIV_A / SCLK_DIV_B (B = 0: integer only). */
+static void esp32s3_uart_get_ref_clk(ESP32UARTState *uart, ESP32UARTRefClk *ref)
+{
+    ESP32S3UARTState *s = ESP32S3_UART(uart);
+    uint32_t sel = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_SEL);
+    uint32_t div_num = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_NUM) + 1;
+    uint32_t div_a = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_A);
+    uint32_t div_b = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_B);
+
+    switch (sel) {
+    case 2:
+        ref->src_hz = ESP32S3_UART_RC_FAST_HZ;
+        break;
+    case 3:
+        ref->src_hz = ESP32S3_UART_XTAL_HZ;
+        break;
+    default:
+        /* 0 and 1: APB, as the ESP-IDF uart_ll_get_sclk() default */
+        ref->src_hz = simuGetApbFreq();
+        break;
+    }
+
+    if (div_b) {
+        ref->div_num = div_num * div_b + div_a;
+        ref->div_den = div_b;
+    } else {
+        ref->div_num = div_num;
+        ref->div_den = 1;
+    }
+}
+
+static void esp32s3_uart_reset(DeviceState *dev)
+{
+    ESP32S3UARTClass *class = ESP32S3_UART_GET_CLASS(dev);
+    ESP32S3UARTState *s = ESP32S3_UART(dev);
+
+    class->parent_reset(dev);
+    /* CONF0 bit 27 is AUTOBAUD_EN on the S3 (reset 0), not TICK_REF_ALWAYS_ON */
+    s->parent.reg[R_UART_CONF0] &= ~(1U << 27);
+    s->parent.use_apb = 0;
+    s->clk_conf = ESP32S3_UART_CLK_CONF_RESET;
+    /* Hardware reset rate is XTAL/2 with CLKDIV 694 (28818 baud); the parent
+     * reset assumes 115200, so sync the cache without a SimulIDE write. */
+    esp32_uart_sync_baud(&s->parent);
+}
 
 static uint64_t esp32s3_uart_read(void *opaque, hwaddr addr, unsigned int size)
 {
@@ -33,6 +93,10 @@ static uint64_t esp32s3_uart_read(void *opaque, hwaddr addr, unsigned int size)
     case A_ESP32S3_UART_CONF1:
         /* Return the mirrored conf1 */
         r = s->conf1;
+        break;
+
+    case A_ESP32S3_UART_CLK_CONF:
+        r = s->clk_conf;
         break;
 
     default:
@@ -66,6 +130,11 @@ static void esp32s3_uart_write(void *opaque, hwaddr addr,
             s->parent.rx_tout_thres = FIELD_EX32(value, ESP32S3_UART_MEM_CONF, RX_TOUT_THRHD);
             break;
 
+        case A_ESP32S3_UART_CLK_CONF:
+            s->clk_conf = (uint32_t)value;
+            esp32_uart_update_baud(&s->parent);
+            break;
+
         case A_ESP32S3_UART_CONF1:
             /* Store the value in our own mirror as the application may read it back */
             s->conf1 = value;
@@ -88,7 +157,6 @@ static void esp32s3_uart_write(void *opaque, hwaddr addr,
 
 static void esp32s3_uart_realize(DeviceState *dev, Error **errp)
 {
-    // ESP32S3UARTState* esp32s3 = ESP32S3_UART(dev);
     ESP32S3UARTClass* esp32s3_class = ESP32S3_UART_GET_CLASS(dev);
 
     /* Call the realize function of the parent class: ESP32UARTClass */
@@ -120,6 +188,13 @@ static void esp32s3_uart_class_init(ObjectClass *klass, void *data)
     esp32s3->parent_uart_read = esp32->uart_read;
     esp32->uart_write = esp32s3_uart_write;
     esp32->uart_read = esp32s3_uart_read;
+
+    /* Reference clock comes from UART_CLK_CONF, not CONF0 bit 27 */
+    esp32->get_ref_clk = esp32s3_uart_get_ref_clk;
+
+    /* Chain the reset: the parent's legacy reset is inherited in dc */
+    esp32s3->parent_reset = dc->legacy_reset;
+    device_class_set_legacy_reset(dc, esp32s3_uart_reset);
 }
 
 static const TypeInfo esp32s3_uart_info = {

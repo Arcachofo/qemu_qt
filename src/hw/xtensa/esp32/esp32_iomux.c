@@ -121,7 +121,7 @@ static void esp32_iomux_init( Object *obj )
 static void esp32_iomux_class_init( ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    dc->legacy_reset = esp32_iomux_reset;
+    device_class_set_legacy_reset(dc, esp32_iomux_reset);
     dc->realize = esp32_iomux_realize;
 }
 

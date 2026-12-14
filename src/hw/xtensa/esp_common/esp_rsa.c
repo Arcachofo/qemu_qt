@@ -437,7 +437,7 @@ static void esp_rsa_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ESPRsaClass* esp_rsa = ESP_RSA_CLASS(klass);
 
-    dc->legacy_reset = esp_rsa_reset;
+    device_class_set_legacy_reset(dc, esp_rsa_reset);
 
     esp_rsa->rsa_exp_mod = esp_rsa_exp_mod;
 }

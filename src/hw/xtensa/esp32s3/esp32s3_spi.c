@@ -38,6 +38,7 @@ enum {
     CMD_WRDI = 0x4,
     CMD_WREN = 0x6,
     CMD_READ = 0x03,
+    CMD_QIOR = 0xeb,
     CMD_HPM = 0xa3,
 };
 
@@ -198,6 +199,14 @@ static void esp32s3_spi_perform_transaction(ESP32S3SpiState *s, ESP32S3SpiTransa
         return;
     }
 
+#if SPI1_DEBUG
+    info_report("[SPI1] TXN cmd=0x%x cmd_bytes=%d addr=0x%x addr_bytes=%d dummy=%d tx=%d rx=%d "
+                "USER=0x%08x USER1=0x%08x USER2=0x%08x MEM_CTRL=0x%08x",
+                t->cmd, t->cmd_bytes, t->addr, t->addr_bytes, t->dummy_bytes,
+                t->tx_bytes, t->rx_bytes,
+                s->mem_user, s->mem_user1, s->mem_user2, s->mem_ctrl);
+#endif
+
     /* Check which CS line is active (low) */
     esp32s3_spi_cs_set(s, 0);
     esp32s3_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, NULL, 0);
@@ -206,6 +215,16 @@ static void esp32s3_spi_perform_transaction(ESP32S3SpiState *s, ESP32S3SpiTransa
     esp32s3_spi_txrx_buffer(s, t->data, t->tx_bytes, t->data, t->rx_bytes);
     qemu_set_irq(s->cs_gpio[0], 1);
     esp32s3_spi_cs_set(s, 1);
+
+#if SPI1_DEBUG
+    if (t->rx_bytes > 0 && t->data) {
+        uint8_t *b = (uint8_t *)t->data;
+        info_report("[SPI1] TXN-RX cmd=0x%x rx[0..%d]=%02x %02x %02x %02x",
+                    t->cmd, t->rx_bytes - 1,
+                    b[0], t->rx_bytes > 1 ? b[1] : 0,
+                    t->rx_bytes > 2 ? b[2] : 0, t->rx_bytes > 3 ? b[3] : 0);
+    }
+#endif
 }
 
 
@@ -213,9 +232,6 @@ static inline bool esp32s3_spi_get_addr(ESP32S3SpiState *s, uint32_t* addr,
                                         uint32_t* len)
 {
     const uint32_t address = FIELD_EX32(s->mem_addr, SPI_MEM_ADDR, USR_ADDR_VALUE);
-    /* SPI Flash expects the address to be sent with MSB first. We make the assumption that
-     * the host computer uses a little-endian CPU. */
-    *addr = bswap32(address);
 
     const uint32_t address_len = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_ADDR_BITLEN);
     *len = (address_len + 8) / 8;
@@ -224,16 +240,40 @@ static inline bool esp32s3_spi_get_addr(ESP32S3SpiState *s, uint32_t* addr,
                       "ESP32-S3 SPI1 address phase exceeds 32 bits\n");
         return false;
     }
+
+    if (*len == 0) {
+        *addr = 0;
+        return true;
+    }
+
+    /* ESP-IDF writes the logical address unshifted in the low bits of ADDR
+     * (e.g. spi_flash_hal_iram.c: ADDRESS_MASK_24BIT), so keep only the
+     * address_len bytes of it. */
+    const uint32_t bits = *len * 8;
+    const uint32_t mask = (bits >= 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    const uint32_t logical = address & mask;
+
+    /* The address is sent MSB first, and esp32s3_spi_txrx_buffer() sends the
+     * low *len bytes of *addr in host (little-endian) order. Lay the bytes out
+     * so that the first byte sent is the most significant one. */
+    *addr = bswap32(logical << (32 - bits));
     return true;
 }
 
-static inline void esp32s3_spi_get_dummy(ESP32S3SpiState *s, uint32_t* len)
+static inline void esp32s3_spi_get_dummy(ESP32S3SpiState *s, uint32_t cmd, uint32_t* len)
 {
-    const uint32_t dummy_count = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_DUMMY_CYCLELEN);
+    /* USR_DUMMY_CYCLELEN stores the cycle count minus one. */
+    const uint32_t dummy_count = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_DUMMY_CYCLELEN) + 1;
 
-    /* The register stores dummy cycles minus one. The flash model consumes whole
-     * bytes, so round up the actual cycle count when forming the dummy phase. */
-    *len = (dummy_count + 8) / 8;
+    /* A quad read (Fast Read Quad I/O, 0xEB, with FREAD_QIO or FREAD_QUAD set)
+     * clocks its dummy phase on four lines, i.e. 4 bits per cycle. The flash
+     * model consumes whole bytes, so round the resulting bit count up. */
+    const bool quad = (cmd == CMD_QIOR) &&
+        (FIELD_EX32(s->mem_ctrl, SPI_MEM_CTRL, FREAD_QIO) ||
+         FIELD_EX32(s->mem_ctrl, SPI_MEM_CTRL, FREAD_QUAD));
+    const uint32_t bits = quad ? dummy_count * 4 : dummy_count;
+
+    *len = (bits + 7) / 8;
 }
 
 static inline uint32_t esp32s3_spi_bits_to_bytes(uint32_t bits_minus_one)
@@ -271,13 +311,10 @@ static void esp32s3_spi_begin_transaction(ESP32S3SpiState *s)
         if (!esp32s3_spi_get_addr(s, &t.addr, &t.addr_bytes)) {
             return;
         }
-        if (t.addr_bytes > 0) {
-            t.addr = t.addr >> (32 - t.addr_bytes * 8);
-        }
 
         /* Only calculate and include dummy cycles when the USR_DUMMY bit is set! */
         if (s->mem_user & R_SPI_MEM_USER_USR_DUMMY_MASK) {
-            esp32s3_spi_get_dummy(s, &t.dummy_bytes);
+            esp32s3_spi_get_dummy(s, t.cmd, &t.dummy_bytes);
         }
     }
 
@@ -295,7 +332,6 @@ static void esp32s3_spi_special_command(ESP32S3SpiState *s, uint32_t command)
         case R_SPI_MEM_CMD_FLASH_READ_MASK:
             t.cmd = CMD_READ;
             if (!esp32s3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
-            if (t.addr_bytes > 0) t.addr = t.addr >> (32 - t.addr_bytes * 8);
             t.data = s->data_reg;
             t.rx_bytes = esp32s3_spi_bits_to_bytes(
                 FIELD_EX32(s->mem_miso_len, SPI_MEM_MISO_DLEN, USR_MISO_DBITLEN));
@@ -345,15 +381,11 @@ static void esp32s3_spi_special_command(ESP32S3SpiState *s, uint32_t command)
         case R_SPI_MEM_CMD_FLASH_SE_MASK:
             t.cmd = CMD_SE;
             if (!esp32s3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
-            /* For the same reasons as explained above, we need to adjust `t.addr`, but here, the shift
-             * to perform is not fixed and depends on the address length */
-            if (t.addr_bytes > 0) t.addr = t.addr >> (32 - t.addr_bytes * 8);
             break;
 
         case R_SPI_MEM_CMD_FLASH_BE_MASK:
             t.cmd = CMD_BE;
             if (!esp32s3_spi_get_addr(s, &t.addr, &t.addr_bytes)) return;
-            if (t.addr_bytes > 0) t.addr = t.addr >> (32 - t.addr_bytes * 8);
             break;
 
         case R_SPI_MEM_CMD_FLASH_CE_MASK:
@@ -527,7 +559,7 @@ static void esp32s3_spi_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32s3_spi_reset;
+    device_class_set_legacy_reset(dc, esp32s3_spi_reset);
     dc->realize = esp32s3_spi_realize;
     device_class_set_props(dc, esp32s3_spi_properties);
 }

@@ -8,9 +8,18 @@
 
 #include "qemu/osdep.h"
 #include "hw/xtensa/esp8266/esp8266_dport.h"
+#include "system/simuliface.h"
 
 #define ESP8266_DPORT_SPI       0x03
 #define ESP8266_DPORT_MACADDR   0x14
+
+/* DPORT_CTL_REG (0x3ff00014): bit 0 = DOUBLE_CLK, CPU 160 MHz when set,
+ * 80 MHz when clear. APB stays at 80 MHz. */
+#define ESP8266_DPORT_CTL_OFFSET    0x14
+#define ESP8266_DPORT_CTL_DOUBLE    (1U << 0)
+#define ESP8266_CPU_80_HZ           80000000U
+#define ESP8266_CPU_160_HZ          160000000U
+#define ESP8266_APB_HZ              80000000U
 
 static uint64_t esp8266_dport_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -31,10 +40,19 @@ static void esp8266_dport_write(void *opaque, hwaddr addr, uint64_t value, unsig
     }
 
     unsigned reg = (addr / 4) % ARRAY_SIZE(s->reg);
+    uint32_t old = s->reg[reg];
     s->reg[reg] = value;
     if (reg == ESP8266_DPORT_SPI && (value & 1)) {
         /* The cache/SPI operation completes synchronously in this model. */
         s->reg[reg] |= 2;
+    }
+
+    /* Only a change of DOUBLE_CLK alters the CPU clock */
+    if (addr == ESP8266_DPORT_CTL_OFFSET &&
+        ((old ^ value) & ESP8266_DPORT_CTL_DOUBLE)) {
+        uint32_t cpu_hz = (value & ESP8266_DPORT_CTL_DOUBLE)
+                          ? ESP8266_CPU_160_HZ : ESP8266_CPU_80_HZ;
+        updtSimuFreq(cpu_hz, ESP8266_APB_HZ);
     }
 }
 
@@ -49,6 +67,7 @@ static const MemoryRegionOps esp8266_dport_ops = {
 void esp8266_dport_reset(Esp8266DportState *s)
 {
     memset(s->reg, 0, sizeof(s->reg));
+    simuSetApbFreq(ESP8266_APB_HZ);
     s->reg[ESP8266_DPORT_MACADDR + 0] = 0x01234567;
     s->reg[ESP8266_DPORT_MACADDR + 1] = 0x89abcdef;
     s->reg[ESP8266_DPORT_MACADDR + 2] = 0x00008000;

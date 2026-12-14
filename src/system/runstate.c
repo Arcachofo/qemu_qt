@@ -843,7 +843,8 @@ int qemu_main_loop(void)
         //printf("Qemu: qemu_main_loop %lu\n", m_arena->loop_timeout_ns );
         main_loop_timeout( m_arena->loop_timeout_ns );
 
-        if( m_arena->irqNumber ) setInterrupt();
+        dispatchSimulideGpio();
+        updtInterrupts();
 
         //printf("Qemu: ----------\n");
         //printf("Qemu: qemu_main_loop %lu\n", getQemu_ps() );

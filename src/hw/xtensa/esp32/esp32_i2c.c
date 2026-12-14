@@ -344,7 +344,7 @@ static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
 
 static void esp32_i2c_updt_frequency( Esp32I2CState* s )
 {
-    uint64_t fAPB = esp32_soc_get_apb_freq();
+    uint64_t fAPB = simuGetApbFreq();
     uint64_t period_ns = s->low_period_reg+1 + s->high_period_reg+7;
     period_ns = period_ns*1000000000/fAPB;
     //uint32_t fSCL = fAPB / (s->low_period_reg + s->high_period_reg );
@@ -560,7 +560,7 @@ static void esp32_i2c_init(Object * obj)
 static void esp32_i2c_class_init(ObjectClass* klass, void* data)
 {
     DeviceClass * dc = DEVICE_CLASS(klass);
-    dc->legacy_reset = esp32_i2c_reset;
+    device_class_set_legacy_reset(dc, esp32_i2c_reset);
 }
 
 static const TypeInfo esp32_i2c_type_info = {

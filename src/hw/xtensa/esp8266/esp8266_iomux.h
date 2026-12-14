@@ -7,7 +7,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Esp8266IomuxState, ESP8266_IOMUX)
 
 #define ESP8266_IOMUX_BASE 0x60000800
-#define ESP8266_IOMUX_SIZE 0x1000
+/* Pad registers end at offset 0x40. Keep the window clear of UART1 at 0x60000f00. */
+#define ESP8266_IOMUX_SIZE 0x100
 
 struct Esp8266IomuxState {
     SysBusDevice parent_obj;

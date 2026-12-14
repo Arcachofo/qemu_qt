@@ -360,7 +360,7 @@ static void esp_sha_class_init(ObjectClass *klass, void *data)
     ESPShaClass* esp_sha = ESP_SHA_CLASS(klass);
 
     dc->realize = esp_sha_realize;
-    dc->legacy_reset = esp_sha_reset;
+    device_class_set_legacy_reset(dc, esp_sha_reset);
 
     esp_sha->sha_start = esp_sha_start;
 }

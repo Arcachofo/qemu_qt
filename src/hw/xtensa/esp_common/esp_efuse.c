@@ -641,7 +641,7 @@ static void esp_efuse_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ESPEfuseClass* esp_efuse = ESP_EFUSE_CLASS(klass);
 
-    dc->legacy_reset = esp_efuse_reset;
+    device_class_set_legacy_reset(dc, esp_efuse_reset);
     dc->realize = esp_efuse_realize;
     device_class_set_props(dc, esp_efuse_properties);
 

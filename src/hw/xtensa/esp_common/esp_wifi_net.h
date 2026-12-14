@@ -23,6 +23,7 @@ typedef struct EspWifiNetState {
     NICState *nic;
     uint32_t ap_state;
     int channel;
+    unsigned probe_req_count;
     uint8_t mode;
     int beacon_ap;
     int inject_queue_size;

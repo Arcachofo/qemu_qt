@@ -30,15 +30,15 @@ static void inputChanged( Esp32GpioState *gpioS, int pin, int val )
     int n1 = pin;
     int i = 0;
     if( pin >= 32 ) { n1 -= 32; i = 1; }
-    uint32_t pinMask = 1 << n1;
+    uint32_t pinMask = 1u << n1;
 
     uint32_t* pcpuInt = &gpioS->gpio_pcpu_int[i];
     uint32_t* acpuInt = &gpioS->gpio_acpu_int[i];
     uint32_t* gpioIn  = &gpioS->gpio_in[i];
 
-    int oldval = *gpioIn & pinMask;
+    int oldval = (*gpioIn >> n1) & 1;   // Previous level, 0 or 1
     *gpioIn &= ~pinMask;
-    *gpioIn |= val;
+    *gpioIn |= ((uint32_t)val << n1);
 
     uint32_t gpioPin = gpioS->gpio_pin[pin];
     int int_type = (gpioPin >> 7) & 7;
@@ -67,23 +67,24 @@ static void readInput( Esp32GpioState *gpioS, int n )
 
     uint64_t addr = n ? 0x40 : 0x3C;
 
-    waitForSynch();
-    m_arena->regAddr    = GPIO_OFFSET+addr;
-    m_arena->regData    = 0;
-    m_arena->qemuAction = 0;
-    m_arena->simuAction = SIM_READ;
-    m_arena->simuTime = getQemu_ps();
+    /// waitForSynch();
+    /// m_arena->regAddr    = GPIO_OFFSET+addr;
+    /// m_arena->regData    = 0;
+    /// m_arena->qemuAction = 0;
+    /// m_arena->simuAction = SIM_READ;
+    /// m_arena->simuTime = getQemu_ps();
 
-    simuSpinBegin();
-    while( !m_arena->qemuAction )  // Wait for SimulIDE to execute Read
-        simuSpinWait( "esp32 gpio readInput" );
-    if( m_arena->qemuAction != SIM_READ ) return;
+    /// simuSpinBegin();
+    /// while( !m_arena->qemuAction )  // Wait for SimulIDE to execute Read
+    ///     simuSpinWait( "esp32 gpio readInput" );
+    /// simuSpinEnd();
+    /// if( m_arena->qemuAction != SIM_READ ) return;
 
-    if( m_arena->irqNumber ) setInterrupt();
+    /// if( simulideInterruptPending() ) setInterrupt();
 
-    uint32_t newVal = m_arena->regData;
-    uint32_t oldVal = gpioS->gpio_in[n];
-    gpioS->gpio_in[n] = newVal;
+    uint32_t newVal = readReg( GPIO_OFFSET+addr ); // m_arena->regData;
+    uint32_t oldVal = gpioS->gpio_in[n];   // Do not update gpio_in here: inputChanged()
+                                           // needs the old level to detect edges.
 
     uint32_t changedMask = newVal ^ oldVal;
     //printf("Input      %lu\n", changedMask ); fflush( stdout );
@@ -93,10 +94,10 @@ static void readInput( Esp32GpioState *gpioS, int n )
     int end   = n ? 40 : 32;
     for( int pin=start; pin<end; ++pin )
     {
-        uint32_t PinMask = 1<<pin;
-        if( changedMask & PinMask )         // Pin changed
+        uint32_t bit = 1u << (pin - start);  // Bit inside GPIO_IN / GPIO_IN1
+        if( changedMask & bit )              // Pin changed
         {
-            uint64_t state = (newVal & PinMask) >> start;
+            int state = (newVal & bit) ? 1 : 0;
             inputChanged( gpioS, pin, state );
         }
     }
@@ -112,7 +113,9 @@ static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
     if( addr < 0x88 ){
         switch( addr ){
         case 0x04: r = gpioS->gpio_out;         break; //GPIO_OUT_REG
+        case 0x10: r = gpioS->gpio_out1;        break; //GPIO_OUT1_REG
         case 0x20: r = gpioS->gpio_enable;      break; //GPIO_ENABLE_REG
+        case 0x2C: r = gpioS->gpio_enable1;     break; //GPIO_ENABLE1_REG
         case 0x38: r = gpioS->strap_mode;       break; //A_GPIO_STRAP:
         case 0x3C:                                     //GPIO_IN_REG
             readInput( gpioS, 0 );   // Read pins
@@ -172,22 +175,32 @@ static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigne
     if( addr  < 0x20 )
     {
         uint32_t oldOut    = gpioS->gpio_out;
+        uint32_t oldOut1   = gpioS->gpio_out1;
         switch( addr ){
         case 0x04: gpioS->gpio_out  =  value; break; // GPIO_OUT_REG
         case 0x08: gpioS->gpio_out |=  value; break; // GPIO_OUT_W1TS_REG
         case 0x0C: gpioS->gpio_out &= ~value; break; // GPIO_OUT_W1TC_REG
+        case 0x10: gpioS->gpio_out1  =  value; break; // GPIO_OUT1_REG
+        case 0x14: gpioS->gpio_out1 |=  value; break; // GPIO_OUT1_W1TS_REG
+        case 0x18: gpioS->gpio_out1 &= ~value; break; // GPIO_OUT1_W1TC_REG
         }
-        if( gpioS->gpio_out != oldOut) writeReg( GPIO_OFFSET+0x04, gpioS->gpio_out );
+        if( gpioS->gpio_out  != oldOut  ) writeReg( GPIO_OFFSET+0x04, gpioS->gpio_out );
+        if( gpioS->gpio_out1 != oldOut1 ) writeReg( GPIO_OFFSET+0x10, gpioS->gpio_out1 );
     }
     else if( addr < 0x38 )
     {
-        uint32_t oldEnable = gpioS->gpio_enable;
+        uint32_t oldEnable  = gpioS->gpio_enable;
+        uint32_t oldEnable1 = gpioS->gpio_enable1;
         switch( addr ){
         case 0x20: gpioS->gpio_enable  =  value; break; // GPIO_ENABLE_REG
         case 0x24: gpioS->gpio_enable |=  value; break; // GPIO_ENABLE_W1TS_REG
         case 0x28: gpioS->gpio_enable &= ~value; break; // GPIO_ENABLE_W1TC_REG
+        case 0x2C: gpioS->gpio_enable1  =  value; break; // GPIO_ENABLE1_REG
+        case 0x30: gpioS->gpio_enable1 |=  value; break; // GPIO_ENABLE1_W1TS_REG
+        case 0x34: gpioS->gpio_enable1 &= ~value; break; // GPIO_ENABLE1_W1TC_REG
         }
-        if( gpioS->gpio_enable != oldEnable ) writeReg( GPIO_OFFSET+0x20, gpioS->gpio_enable );
+        if( gpioS->gpio_enable  != oldEnable  ) writeReg( GPIO_OFFSET+0x20, gpioS->gpio_enable );
+        if( gpioS->gpio_enable1 != oldEnable1 ) writeReg( GPIO_OFFSET+0x2C, gpioS->gpio_enable1 );
     }
     else if( addr < 0x88 )
     {
@@ -272,7 +285,7 @@ static void esp32_gpio_class_init( ObjectClass *klass, void *data )
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_gpio_reset;
+    device_class_set_legacy_reset(dc, esp32_gpio_reset);
     dc->realize      = esp32_gpio_realize;
     device_class_set_props( dc, esp32_gpio_properties );
 }

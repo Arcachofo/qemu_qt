@@ -644,7 +644,7 @@ static void esp32_timg_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_timg_reset;
+    device_class_set_legacy_reset(dc, esp32_timg_reset);
     dc->realize = esp32_timg_realize;
     device_class_set_props(dc, esp32_timg_properties);
 }

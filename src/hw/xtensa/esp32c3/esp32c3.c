@@ -121,6 +121,12 @@ struct Esp32C3MachineState {
 #define ESP32C3_LEDC_OFFSET      (DR_REG_LEDC_BASE - ESP32C3_IO_START_ADDR)
 #define ESP32C3_LEDC_SIZE        0x100
 
+/* APB_SARADC (SAR ADC1 one-time sampling) is bridged to SimulIDE.
+ * SimulIDE owns the register contents: it samples the pin on ONETIME_START
+ * and returns DONE/DATA. The whole 4 KB block is forwarded. */
+#define ESP32C3_SARADC_OFFSET    (DR_REG_APB_SARADC_BASE - ESP32C3_IO_START_ADDR)
+#define ESP32C3_SARADC_SIZE      0x1000
+
 /* Temporary macro to mark the CPU as in non-debugging mode */
 #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
 
@@ -246,22 +252,25 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 
     if (addr >= ESP32C3_LEDC_OFFSET &&
         addr < ESP32C3_LEDC_OFFSET + ESP32C3_LEDC_SIZE) {
-        return m_arena ? readReg(addr) : 0;
+        return readReg(addr);
+    }
+
+    if (addr >= ESP32C3_SARADC_OFFSET &&
+        addr < ESP32C3_SARADC_OFFSET + ESP32C3_SARADC_SIZE) {
+        return readReg(addr & ~3u);
     }
 
     if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
-        return m_arena ? readReg(addr) : 0;
+        return readReg(addr);
     }
 
     if (size == 4 && !(phys_addr & 3)) {
         if (addr_in_range(phys_addr, DR_REG_FE2_BASE,
                           DR_REG_FE2_BASE + 0x1000)) {
             registers = ms->fe2_registers;
-        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE,
-                                 DR_REG_FE_BASE + 0x1000)) {
+        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE, DR_REG_FE_BASE + 0x1000)) {
             registers = ms->fe_registers;
-        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE,
-                                 DR_REG_BB_BASE + 0x1000)) {
+        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE, DR_REG_BB_BASE + 0x1000)) {
             registers = ms->bb_registers;
         }
     }
@@ -318,35 +327,36 @@ static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned
 
     if (addr >= ESP32C3_LEDC_OFFSET &&
         addr < ESP32C3_LEDC_OFFSET + ESP32C3_LEDC_SIZE) {
-        if (m_arena) {
-            writeReg(addr, value);
-        }
+        writeReg(addr, value);
+
+        return;
+    }
+
+    if (addr >= ESP32C3_SARADC_OFFSET &&
+        addr < ESP32C3_SARADC_OFFSET + ESP32C3_SARADC_SIZE) {
+        writeReg(addr & ~3u, value);
+
         return;
     }
 
     if (addr >= 0x9004 && addr <= 0x9058 && !(addr & 3)) {
-        if (m_arena) {
-            writeReg(addr, value);
-        }
+        writeReg(addr, value);
+
         return;
     }
 
     if (size == 4 && !(phys_addr & 3)) {
-        if (addr_in_range(phys_addr, DR_REG_FE2_BASE,
-                          DR_REG_FE2_BASE + 0x1000)) {
+        if (addr_in_range(phys_addr, DR_REG_FE2_BASE, DR_REG_FE2_BASE + 0x1000)) {
             registers = ms->fe2_registers;
-        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE,
-                                 DR_REG_FE_BASE + 0x1000)) {
+        } else if (addr_in_range(phys_addr, DR_REG_FE_BASE, DR_REG_FE_BASE + 0x1000)) {
             registers = ms->fe_registers;
-        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE,
-                                 DR_REG_BB_BASE + 0x1000)) {
+        } else if (addr_in_range(phys_addr, DR_REG_BB_BASE, DR_REG_BB_BASE + 0x1000)) {
             registers = ms->bb_registers;
         }
     }
 
     if (registers) {
-        hwaddr base = addr_in_range(phys_addr, DR_REG_FE2_BASE,
-                                    DR_REG_FE2_BASE + 0x1000) ?
+        hwaddr base = addr_in_range(phys_addr, DR_REG_FE2_BASE, DR_REG_FE2_BASE + 0x1000) ?
                       DR_REG_FE2_BASE :
                       addr_in_range(phys_addr, DR_REG_FE_BASE,
                                     DR_REG_FE_BASE + 0x1000) ?
@@ -356,11 +366,9 @@ static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned
         registers[offset / sizeof(uint32_t)] = value;
         if (base == DR_REG_FE_BASE && offset == ESP32C3_FE_IQ_EST_CTRL) {
             if (value & ESP32C3_FE_IQ_EST_START) {
-                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS /
-                                 sizeof(uint32_t)] |= ESP32C3_FE_IQ_EST_DONE;
+                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS / sizeof(uint32_t)] |= ESP32C3_FE_IQ_EST_DONE;
             } else {
-                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS /
-                                 sizeof(uint32_t)] &= ~ESP32C3_FE_IQ_EST_DONE;
+                ms->fe_registers[ESP32C3_FE_IQ_EST_STATUS / sizeof(uint32_t)] &= ~ESP32C3_FE_IQ_EST_DONE;
             }
         }
         esp32c3_trace_phy_mmio(phys_addr, true, size, value);
@@ -406,8 +414,8 @@ static void esp32c3_init_spi_flash(Esp32C3MachineState *ms, BlockBackend* blk)
         case 8  * MB: flash_model = "w25q64";    break;
         case 16 * MB: flash_model = "is25lp128"; break;
         default:
-            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
-            return;
+            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported (got %" PRId64 " bytes)", image_size);
+            exit(1);
     }
 
     /* Create the SPI flash model */
@@ -443,7 +451,7 @@ static void esp32c3_mac_irq_set(void *opaque, int source, int level)
 static NICInfo *esp32c3_find_wifi_nic(void)
 {
 #if ESP32C3_WIFI_DIAGNOSTICS
-    qemu_log("esp32c3: searching %d NIC configuration(s) for model %s\n",
+    qemu_log_mask(LOG_ESP_INIT, "esp32c3: searching %d NIC configuration(s) for model %s\n",
              nb_nics, TYPE_ESP32C3_WIFI);
 #endif
 
@@ -452,7 +460,7 @@ static NICInfo *esp32c3_find_wifi_nic(void)
 
 #if ESP32C3_WIFI_DIAGNOSTICS
         if (nd->used) {
-            qemu_log("esp32c3: NIC[%d] name=%s model=%s instantiated=%d\n",
+            qemu_log_mask(LOG_ESP_INIT, "esp32c3: NIC[%d] name=%s model=%s instantiated=%d\n",
                      i, nd->name ? nd->name : "(anonymous)",
                      nd->model ? nd->model : "(unspecified)",
                      nd->instantiated);
@@ -461,13 +469,13 @@ static NICInfo *esp32c3_find_wifi_nic(void)
         if (nd->used && nd->model &&
             strcmp(nd->model, TYPE_ESP32C3_WIFI) == 0) {
 #if ESP32C3_WIFI_DIAGNOSTICS
-            qemu_log("esp32c3: selected Wi-Fi NIC[%d]\n", i);
+            qemu_log_mask(LOG_ESP_INIT, "esp32c3: selected Wi-Fi NIC[%d]\n", i);
 #endif
             return nd;
         }
     }
 #if ESP32C3_WIFI_DIAGNOSTICS
-    qemu_log("esp32c3: no Wi-Fi NIC matched model %s\n",
+    qemu_log_mask(LOG_GUEST_ERROR, "esp32c3: no Wi-Fi NIC matched model %s\n",
              TYPE_ESP32C3_WIFI);
 #endif
     return NULL;
@@ -488,7 +496,7 @@ static void esp32c3_init_wifi(Esp32C3MachineState *ms)
     ms->wifi_dev = DEVICE(&ms->wifi);
     qdev_set_nic_properties(ms->wifi_dev, nd);
 #if ESP32C3_WIFI_DIAGNOSTICS
-    qemu_log("esp32c3: Wi-Fi NIC properties applied; instantiated=%d\n",
+    qemu_log_mask(LOG_ESP_INIT, "esp32c3: Wi-Fi NIC properties applied; instantiated=%d\n",
              nd->instantiated);
 #endif
 
@@ -504,7 +512,7 @@ static void esp32c3_init_wifi(Esp32C3MachineState *ms)
         ms->efuse.parent.efuses.blocks.rd_mac_spi_sys_1 =
             (uint32_t)mac[1] | ((uint32_t)mac[0] << 8);
 #if ESP32C3_WIFI_DIAGNOSTICS
-        qemu_log("esp32c3: seeded factory MAC eFuse from Wi-Fi NIC "
+        qemu_log_mask(LOG_ESP_INIT, "esp32c3: seeded factory MAC eFuse from Wi-Fi NIC "
                  "%02x:%02x:%02x:%02x:%02x:%02x\n",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 #endif
@@ -575,7 +583,7 @@ static void esp32c3_load_firmware(MachineState *machine)
 
     if (machine->kernel_filename) {
         if (bios_filename) {
-            qemu_log("Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
+            qemu_log_mask(LOG_ESP_INIT, "Warning: both -bios and -kernel arguments specified. Only loading the the -kernel file.\n");
         }
         bios_filename = machine->kernel_filename;
     }
@@ -598,7 +606,7 @@ static void esp32c3_load_firmware(MachineState *machine)
                         EM_RISCV, 1, 0, NULL, false, NULL);
 
         /* On failure, riscv_load_kernel exits the program */
-        qemu_log("Loading kernel at address 0x%08" PRIx64 "\n", elf_entry);
+        qemu_log_mask(LOG_ESP_INIT, "Loading kernel at address 0x%08" PRIx64 "\n", elf_entry);
         riscv_load_kernel(machine, &hart, elf_entry, false, NULL);
         if (elf_entry != ESP32C3_RESET_ADDRESS) {
             qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", elf_entry);
@@ -632,10 +640,10 @@ static void esp32c3_machine_init(MachineState *machine)
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
     if (dinfo) {
         /* MTD was given! We need to initialize and emulate SPI flash */
-        qemu_log("Adding SPI flash device\n");
+        qemu_log_mask(LOG_ESP_INIT, "Adding SPI flash device\n");
         blk = blk_by_legacy_dinfo(dinfo);
     } else {
-        qemu_log("Not initializing SPI Flash\n");
+        qemu_log_mask(LOG_ESP_INIT, "Not initializing SPI Flash\n");
     }
 
     /* Re-use the macro that checks and casts any generic/parent class to the real child instance */

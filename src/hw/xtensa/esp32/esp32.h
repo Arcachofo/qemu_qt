@@ -12,6 +12,7 @@
 #include "hw/xtensa/esp32/esp32_sha.h"
 #include "hw/xtensa/esp32/esp32_aes.h"
 #include "hw/xtensa/esp32/esp32_ledc.h"
+#include "hw/xtensa/esp32/esp32_sens.h"
 #include "hw/xtensa/esp32/esp32_rsa.h"
 #include "hw/xtensa/esp32/esp32_frc_timer.h"
 #include "hw/xtensa/esp32/esp32_timg.h"
@@ -45,6 +46,7 @@ typedef struct Esp32SocState {
     Esp32GpioState gpio;
     Esp32RngState rng;
     Esp32RtcCntlState rtc_cntl;
+    Esp32SensState sens;
     Esp32FrcTimerState frc_timer[ESP32_FRC_COUNT];
     Esp32TimgState timg[ESP32_TIMG_COUNT];
     Esp32SpiState spi[ESP32_SPI_COUNT];
@@ -79,5 +81,4 @@ typedef struct Esp32SocState {
     uint32_t cpu_clk_freq;
 } Esp32SocState;
 
-uint32_t esp32_soc_get_apb_freq(void);
 uint32_t esp32_soc_get_cpu_freq(void);

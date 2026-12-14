@@ -38,6 +38,7 @@ enum {
     CMD_WRDI = 0x4,
     CMD_WREN = 0x6,
     CMD_READ = 0x03,
+    CMD_QIOR = 0xeb,
     CMD_HPM = 0xa3,
 };
 
@@ -163,6 +164,13 @@ static void esp32c3_spi_perform_transaction(ESP32C3SpiState *s, ESP32C3SpiTransa
                       "ESP32-C3 SPI1 transaction exceeds supported phase/buffer limits\n");
         return;
     }
+
+#if SPI1_DEBUG
+    info_report("[SPI1] TXN cmd=0x%x cmd_bytes=%d addr=0x%x addr_bytes=%d dummy=%d tx=%d rx=%d",
+                t->cmd, t->cmd_bytes, t->addr, t->addr_bytes, t->dummy_bytes,
+                t->tx_bytes, t->rx_bytes);
+#endif
+
     qemu_set_irq(s->cs_gpio[0], 0);
     esp32c3_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, NULL, 0);
     esp32c3_spi_txrx_buffer(s, &t->addr, t->addr_bytes, NULL, 0);
@@ -185,15 +193,22 @@ static inline bool esp32c3_spi_get_addr(ESP32C3SpiState *s, uint32_t* addr, uint
     return *len > 0 && *len <= sizeof(*addr);
 }
 
-static inline void esp32c3_spi_get_dummy(ESP32C3SpiState *s, uint32_t* len)
+static inline void esp32c3_spi_get_dummy(ESP32C3SpiState *s, uint32_t cmd, uint32_t* len)
 {
+    /* USER1 stores the cycle count minus one. */
     const uint32_t dummy_count = FIELD_EX32(s->mem_user1, SPI_MEM_USER1,
                                              USR_DUMMY_CYCLELEN) + 1;
 
-    /* USER1 stores the cycle count minus one. The byte-oriented SSI flash
-     * model rounds the resulting number of cycles up to whole bytes.
+    /* A quad read (Fast Read Quad I/O, 0xEB, with FREAD_QIO or FREAD_QUAD set)
+     * clocks its dummy phase on four lines, i.e. 4 bits per cycle. The flash
+     * model consumes whole bytes, so round the resulting bit count up.
      */
-    *len = (dummy_count + 7) / 8;
+    const bool quad = (cmd == CMD_QIOR) &&
+        (FIELD_EX32(s->mem_ctrl, SPI_MEM_CTRL, FREAD_QIO) ||
+         FIELD_EX32(s->mem_ctrl, SPI_MEM_CTRL, FREAD_QUAD));
+    const uint32_t bits = quad ? dummy_count * 4 : dummy_count;
+
+    *len = (bits + 7) / 8;
 }
 
 static void esp32c3_spi_begin_transaction(ESP32C3SpiState *s)
@@ -233,7 +248,7 @@ static void esp32c3_spi_begin_transaction(ESP32C3SpiState *s)
     }
 
     if (s->mem_user & R_SPI_MEM_USER_USR_DUMMY_MASK) {
-        esp32c3_spi_get_dummy(s, &t.dummy_bytes);
+        esp32c3_spi_get_dummy(s, t.cmd, &t.dummy_bytes);
     }
 
     esp32c3_spi_perform_transaction(s, &t);
@@ -475,7 +490,7 @@ static void esp32c3_spi_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32c3_spi_reset;
+    device_class_set_legacy_reset(dc, esp32c3_spi_reset);
     dc->realize = esp32c3_spi_realize;
     device_class_set_props(dc, esp32c3_spi_properties);
 }

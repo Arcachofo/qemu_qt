@@ -243,7 +243,7 @@ static bool esp32c3_gp_spi_start(ESP32C3GpSpiState *s)
         div = FIELD_EX32(s->clock, ESP32C3_GP_SPI_CLOCK, CLKCNT_N) + 1;
     }
     s->byte_period_ns = DIV_ROUND_UP((uint64_t)pre * div * 1000000000ULL,
-                                     80000000ULL);
+                                     simuGetApbFreq());
     if (s->stream_len == 0) {
         esp32c3_gp_spi_complete(s);
     } else {

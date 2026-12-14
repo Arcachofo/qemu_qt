@@ -572,7 +572,7 @@ static void dwc_sdmmc_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = dwc_sdmmc_reset;
+    device_class_set_legacy_reset(dc, dwc_sdmmc_reset);
     device_class_set_props(dc, dwc_sdmmc_properties);
 }
 

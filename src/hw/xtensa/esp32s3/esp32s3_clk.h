@@ -31,8 +31,9 @@
 /**
  * Values for SYSTEM_PLL_FREQ_SEL
  */
-#define ESP32S3_FREQ_SEL_PLL_480    0
-#define ESP32S3_FREQ_SEL_PLL_320    1
+/* S3: 1 selects the 480 MHz PLL (needed for 240 MHz), 0 the 320 MHz PLL */
+#define ESP32S3_FREQ_SEL_PLL_480    1
+#define ESP32S3_FREQ_SEL_PLL_320    0
 
 /**
  * Values for SYSTEM_CPUPERIOD_SEL
@@ -59,6 +60,10 @@ typedef struct ESP32S3ClockState {
     uint32_t app_cpu_addr;
     
     uint32_t sys_ext_dev_enc_dec_ctrl;
+
+    /* Last CPU/APB frequency reported to SimulIDE, 0 = not yet reported */
+    uint32_t cpu_freq_hz;
+    uint32_t apb_freq_hz;
 } ESP32S3ClockState;
 
 typedef struct ESP32S3ClockClass {

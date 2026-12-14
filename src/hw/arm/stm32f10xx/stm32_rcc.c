@@ -712,11 +712,7 @@ static void stm32_rcc_hclk_upd_irq_handler(void *opaque, int n, int level)
         //external_ref_clock_scale = NANOSECONDS_PER_SECOND / ext_ref_freq;
 
 
-        updtCpuFreqHz( hclk_freq );
-
-        //double ps_instr = (double)hclk_freq/1000000;
-        //ps_instr = 1000000/ps_instr;
-        //m_arena->ps_per_inst = ps_instr;
+        /// updtCpuFreqHz( hclk_freq );
 
         //printf("Qemu: stm32_rcc_hclk %i Hz %f ps\n", hclk_freq, m_arena->ps_per_inst );
 
@@ -726,16 +722,20 @@ static void stm32_rcc_hclk_upd_irq_handler(void *opaque, int n, int level)
         clktree_set_selected_input( s->PCLK1, 0 );
         clktree_set_selected_input( s->PCLK2, 0 );
 
-        uint64_t now = getQemu_ps();
-        if( now == 0 ) now = 5;     // hack to proccess event at time=0
-        waitForSynch();
-        m_arena->regData = clktree_get_output_freq( s->PCLK1 );
-        m_arena->regAddr = clktree_get_output_freq( s->PCLK2 );
-        m_arena->simuAction = SIM_FREQ;
-        m_arena->simuTime = now;
+        uint32_t apb1 = clktree_get_output_freq( s->PCLK1 );
+        uint32_t apb2 = clktree_get_output_freq( s->PCLK2 );
 
-        printf("Qemu: APB1 freq: %f MHz\n", (double)m_arena->regData/1000000.0 );
-        printf("Qemu: APB2 freq: %f MHz\n", (double)m_arena->regAddr/1000000.0 );
+        updtStmFreqs( hclk_freq, apb1, apb2 );
+
+        /// uint64_t now = getQemu_ps();
+        /// waitForSynch();
+        /// m_arena->regData = apb1;
+        /// m_arena->regAddr = apb2;
+        /// m_arena->simuAction = SIM_FREQ;
+        /// m_arena->simuTime = now;
+
+        printf("Qemu: APB1 freq: %f MHz\n", (double)apb1/1000000.0 );
+        printf("Qemu: APB2 freq: %f MHz\n", (double)apb2/1000000.0 );
         //printf("Qemu:  %i %i %i\n", s->PCLK1->multiplier, s->PCLK1->divisor,s->PCLK1->input_freq );
         //printf("Qemu:  %i %i %i\n", s->PCLK2->multiplier, s->PCLK2->divisor,s->PCLK2->input_freq );
 

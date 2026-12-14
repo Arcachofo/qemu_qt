@@ -50,7 +50,7 @@ void HELPER(update_ccount)(CPUXtensaState *env)
 
 void HELPER(trace_intenable)(CPUXtensaState *env, uint32_t pc, uint32_t v)
 {
-    qemu_log_mask(LOG_UNIMP, "xtensa-intenable: pc=0x%08x INTENABLE "
+    qemu_log_mask(LOG_ESP_XTENSA, "xtensa-intenable: pc=0x%08x INTENABLE "
                   "0x%08x -> 0x%08x INTSET=0x%08x PS=0x%08x\n", pc,
                   env->sregs[INTENABLE], v, env->sregs[INTSET],
                   env->sregs[PS]);
@@ -75,13 +75,13 @@ void HELPER(trace_fiq_pc)(CPUXtensaState *env, uint32_t pc)
                            MEMTXATTRS_UNSPECIFIED, &flag, sizeof(flag));
         gptr = le32_to_cpu(gptr);
 
-        qemu_log_mask(LOG_UNIMP, "xtensa-fiq-entry: hits=%" PRIu64 " "
+        qemu_log_mask(LOG_ESP_XTENSA, "xtensa-fiq-entry: hits=%" PRIu64 " "
                       "PS=0x%08x INTENABLE=0x%08x INTSET=0x%08x "
                       "ptr3ff20014=0x%08x flag98d5=%u\n", hits,
                       env->sregs[PS], env->sregs[INTENABLE],
                       env->sregs[INTSET], gptr, flag);
     } else if (hits <= 32 || (hits & 0xffff) == 0) {
-        qemu_log_mask(LOG_UNIMP, "xtensa-fiq: hits=%" PRIu64 " pc=0x%08x "
+        qemu_log_mask(LOG_ESP_XTENSA, "xtensa-fiq: hits=%" PRIu64 " pc=0x%08x "
                       "PS=0x%08x INTENABLE=0x%08x INTSET=0x%08x\n", hits, pc,
                       env->sregs[PS], env->sregs[INTENABLE],
                       env->sregs[INTSET]);
@@ -125,7 +125,7 @@ void HELPER(trace_fn)(CPUXtensaState *env, uint32_t pc)
 {
     for (size_t i = 0; i < sizeof(esp_trace_fns) / sizeof(esp_trace_fns[0]); i++) {
         if (esp_trace_fns[i].pc == pc) {
-            qemu_log_mask(LOG_UNIMP, "xtensa-fn: %s a0=0x%08x a2=0x%08x "
+            qemu_log_mask(LOG_ESP_XTENSA, "xtensa-fn: %s a0=0x%08x a2=0x%08x "
                           "a3=0x%08x a4=0x%08x PS=0x%08x INTENABLE=0x%08x\n",
                           esp_trace_fns[i].name, env->regs[0], env->regs[2],
                           env->regs[3], env->regs[4], env->sregs[PS],
@@ -136,7 +136,7 @@ void HELPER(trace_fn)(CPUXtensaState *env, uint32_t pc)
 
 void HELPER(trace_l1_entry)(CPUXtensaState *env, uint32_t pc)
 {
-    qemu_log_mask(LOG_UNIMP, "xtensa-l1: entry pc=0x%08x INTSET=0x%08x "
+    qemu_log_mask(LOG_ESP_XTENSA, "xtensa-l1: entry pc=0x%08x INTSET=0x%08x "
                   "INTENABLE=0x%08x PS=0x%08x EPC1=0x%08x\n", pc,
                   env->sregs[INTSET], env->sregs[INTENABLE],
                   env->sregs[PS], env->sregs[EPC1]);

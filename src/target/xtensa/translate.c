@@ -1152,13 +1152,14 @@ static void xtensa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         return;
     }
 
-    if (esp_trace_fn_pc(dc->pc)) {
-        /* Debug: entry of SDK scan/connect functions. */
+    if (qemu_loglevel_mask(LOG_ESP_XTENSA) && esp_trace_fn_pc(dc->pc)) {
+        /* Debug (-d esp-xtensa): entry of SDK scan/connect functions. */
         gen_helper_trace_fn(tcg_env, tcg_constant_i32(dc->pc));
     }
 
-    if (dc->pc >= 0x40102ddc && dc->pc < 0x40103000) {
-        /* Debug: trace wDev_ProcessFiq (WDEV interrupt handler). */
+    if (qemu_loglevel_mask(LOG_ESP_XTENSA) &&
+        dc->pc >= 0x40102ddc && dc->pc < 0x40103000) {
+        /* Debug (-d esp-xtensa): trace wDev_ProcessFiq (WDEV interrupt handler). */
         gen_helper_trace_fiq_pc(tcg_env, tcg_constant_i32(dc->pc));
     }
 
@@ -2083,7 +2084,8 @@ static void translate_rsr_ccount(DisasContext *dc, const OpcodeArg arg[],
 #ifndef CONFIG_USER_ONLY
     translator_io_start(&dc->base);
     gen_helper_update_ccount(tcg_env);
-    if (par[0] == INTSET && dc->pc == 0x400004b9) {
+    if (qemu_loglevel_mask(LOG_ESP_XTENSA) &&
+        par[0] == INTSET && dc->pc == 0x400004b9) {
         /* ROM XTOS level-1 dispatcher entry (_xtos_l1int_handler). */
         gen_helper_trace_l1_entry(tcg_env, tcg_constant_i32(dc->pc));
     }
@@ -2431,7 +2433,7 @@ static void translate_wsr(DisasContext *dc, const OpcodeArg arg[],
                           const uint32_t par[])
 {
     if (sr_name[par[0]]) {
-        if (par[0] == INTENABLE) {
+        if (par[0] == INTENABLE && qemu_loglevel_mask(LOG_ESP_XTENSA)) {
             gen_helper_trace_intenable(tcg_env,
                                        tcg_constant_i32(dc->pc), arg[0].in);
         }
@@ -2635,7 +2637,7 @@ static void translate_xsr(DisasContext *dc, const OpcodeArg arg[],
     if (sr_name[par[0]]) {
         TCGv_i32 tmp = tcg_temp_new_i32();
 
-        if (par[0] == INTENABLE) {
+        if (par[0] == INTENABLE && qemu_loglevel_mask(LOG_ESP_XTENSA)) {
             gen_helper_trace_intenable(tcg_env,
                                        tcg_constant_i32(dc->pc), arg[0].in);
         }

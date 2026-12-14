@@ -27,13 +27,6 @@
 //#include "trace.h"
 
 #include "system/simuliface.h"
-#ifdef TARGET_RISCV
-/* The ESP32-C3 has its own clock model; use its reset APB clock for the
- * shared UART register implementation until clock bridging is connected. */
-#define esp32_soc_get_apb_freq() 80000000
-#else
-#include "esp32.h"
-#endif
 
 void esp32_uart_update_irq(ESP32UARTState *s)
 {
@@ -41,7 +34,7 @@ void esp32_uart_update_irq(ESP32UARTState *s)
 
     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
     uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) > s->rx_full_threshold);
-    uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) != 0);
+    uint32_t tx_done_raw = s->tx_done;
     uint32_t rxfifo_tout_raw = (s->rxfifo_tout) ? 1 : 0;
 
     uint32_t int_raw = s->reg[R_UART_INT_RAW];
@@ -103,6 +96,7 @@ static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
             error_report("esp_uart: read UART FIFO while it is empty");
         } else {
             r = fifo8_pop(&s->rx_fifo);
+
             if (!fifo8_num_used(&s->rx_fifo)) {
                 timer_del(&s->rx_timeout_timer);
             }
@@ -162,22 +156,59 @@ static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
 //    return baud_rate;
 //}
 
-static void updateBaud( ESP32UARTState *s )
+/* Duration of a 10-bit frame in ns, rounded to nearest. */
+static uint64_t uart_frame_time_ns(uint32_t baud_rate)
 {
-    uint32_t baud_rate = 115273;
-    uint32_t freq = (s->use_apb || s->apb_clock) ?
-                    esp32_soc_get_apb_freq() : 1000000;
-    if( freq == 0 ) freq = 40000001;
-    if( s->clkdiv ) baud_rate = (freq << 4) / s->clkdiv;
+    return (NANOSECONDS_PER_SECOND * 10 + baud_rate / 2) / baud_rate;
+}
 
-    uint32_t bitTime = 1e9/baud_rate;
-    s->frame_time_ns = bitTime*10;  /// TODO: this depends on frame size
+/* Default (ESP32) reference clock: bit 27 of CONF0 selects APB, else 1 MHz. */
+static void esp32_uart_get_ref_clk(ESP32UARTState *s, ESP32UARTRefClk *ref)
+{
+    ref->src_hz = (s->use_apb || s->apb_clock) ? simuGetApbFreq() : 1000000;
+    ref->div_num = 1;
+    ref->div_den = 1;
+}
+
+static uint32_t esp32_uart_calc_baud(ESP32UARTState *s)
+{
+    ESP32UARTRefClk ref;
+    ESP32_UART_GET_CLASS(s)->get_ref_clk(s, &ref);
+
+    if( ref.src_hz == 0 ) ref.src_hz = 40000001;
+    if( !s->clkdiv || !ref.div_num ) return 115273;
+
+    return (uint32_t)(((uint64_t)ref.src_hz << 4) * ref.div_den /
+                      ((uint64_t)s->clkdiv * ref.div_num));
+}
+
+/* Refresh the cached rate after a reset without telling SimulIDE. Used by
+ * chips whose reset clock differs from the default in the generic reset. */
+void esp32_uart_sync_baud( ESP32UARTState *s )
+{
+    uint32_t baud_rate = esp32_uart_calc_baud(s);
+    s->baud_rate = baud_rate;
+    s->frame_time_ns = uart_frame_time_ns(baud_rate);
+    esp32_uart_set_rx_timeout(s);
+}
+
+void esp32_uart_update_baud( ESP32UARTState *s )
+{
+    uint32_t baud_rate = esp32_uart_calc_baud(s);
+
+    s->frame_time_ns = uart_frame_time_ns(baud_rate);  /// TODO: this depends on frame size
     if( s->baud_rate != baud_rate ){
         s->baud_rate = baud_rate;
         esp32_uart_set_rx_timeout(s);
-        //printf("Qemu: baudrate %i %i %i %lu\n", baud_rate, s->clkdiv, freq, s->frame_time_ns ); fflush( stdout );
-        writeReg( (s->iomem.addr & 0x000FFFFF)+A_UART_CLKDIV, bitTime );
+        /* SimulIDE takes the baud rate itself (not the bit time) at CLKDIV's bridge address */
+        writeReg( (s->iomem.addr & 0x000FFFFF)+A_UART_CLKDIV, baud_rate );
     }
+}
+
+/* Reference clock changed (APB PLL/XTAL switch): recompute baud and frame time. */
+static void esp32_uart_apb_changed(void *opaque, uint32_t apb_hz)
+{
+    esp32_uart_update_baud( ESP32_UART(opaque) );
 }
 
 
@@ -191,6 +222,7 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
             error_report("esp_uart: write to UART FIFO while it is full");
         } else {
             //printf("Qemu: uart_write, %lu\n", value ); fflush( stdout );
+            s->tx_done = false;
             fifo8_push( &s->tx_fifo, value );
             if( fifo8_num_used(&s->tx_fifo) == 1 ) uart_send_next( s );
             //uart_transmit(NULL, G_IO_OUT, s);
@@ -201,13 +233,18 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
         s->reg[R_UART_INT_ST] &= ~((uint32_t) value);
         s->reg[R_UART_INT_RAW] &= ~((uint32_t) value);
         s->reg[addr / 4] = value;
+        if (value & R_UART_INT_CLR_TX_DONE_MASK) {
+            s->tx_done = false;
+        }
         if (value & R_UART_INT_CLR_RXFIFO_TOUT_MASK) {
             s->rxfifo_tout = false;
             esp32_uart_set_rx_timeout(s);
         }
         break;
 
-    case A_UART_INT_ENA: s->reg[addr / 4] = value; break;
+    case A_UART_INT_ENA:
+        s->reg[addr / 4] = value;
+        break;
     case A_UART_CLKDIV: {
         s->reg[addr / 4] = value;
 
@@ -216,7 +253,7 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
         uint32_t clkdiv = clkInt | clkFra;
         if( s->clkdiv != clkdiv ){
             s->clkdiv = clkdiv;
-            updateBaud( s );
+            esp32_uart_update_baud( s );
         }
         //unsigned clkdiv = (FIELD_EX32( value, UART_CLKDIV, CLKDIV) << 4)
         //                 + FIELD_EX32( value, UART_CLKDIV, CLKDIV_FRAG);
@@ -247,11 +284,14 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
         if (FIELD_EX32(value, UART_CONF0, TXFIFO_RST)) {
             fifo8_reset(&s->tx_fifo);
             timer_del(&s->tx_timer);
+            s->tx_done = true;
         }
+        /* Bit 27 is TICK_REF_ALWAYS_ON on the ESP32. Chips that do not use it
+         * (S3: AUTOBAUD_EN) override get_ref_clk and ignore this flag. */
         uint8_t use_apb = FIELD_EX32(value, UART_CONF0, TICK_REF_ALWAYS_ON);
         if( s->use_apb != use_apb ){
             s->use_apb = use_apb;
-            updateBaud( s );
+            esp32_uart_update_baud( s );
         }
         //printf("Qemu: CONF0 %lu\n", value ); fflush( stdout );
         writeReg( (s->iomem.addr & 0x000FFFFF)+addr, value );
@@ -260,6 +300,7 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
         s->reg[addr / 4] = value;
         s->tx_empty_threshold = FIELD_EX32(s->reg[R_UART_CONF1], UART_CONF1, TXFIFO_EMPTY_THRD);
         s->rx_full_threshold = FIELD_EX32(s->reg[R_UART_CONF1], UART_CONF1, RXFIFO_FULL_THRD);
+
         /* On the ESP32, rx_tout_thres is in units of (bit_time * 8).
          * Note this is different on later chips.
          */
@@ -318,7 +359,11 @@ static void uart_tx_timer_cb(void* opaque)
     ESP32UARTState *s = ESP32_UART(opaque);
 
     fifo8_pop( &s->tx_fifo );
-    if( fifo8_num_used( &s->tx_fifo ) ) uart_send_next( s );
+    if( fifo8_num_used( &s->tx_fifo ) ) {
+        uart_send_next( s );
+    } else {
+        s->tx_done = true;
+    }
     //printf("uart_tx_timer %lu\n", getQemu_ps() );fflush( stdout );
     esp32_uart_update_irq(s);
 }
@@ -352,13 +397,15 @@ static void esp32_uart_reset(DeviceState *dev)
     s->reg[R_UART_AUTOBAUD] = 0;
     /* Default baud rate divider after reset */
     s->reg[R_UART_CLKDIV] = FIELD_DP32(0, UART_CLKDIV, CLKDIV, 0x2B6);
+    /* TICK_REF_ALWAYS_ON (CONF0 bit 27) resets to 1: APB clock (ESP-IDF uart_reg.h) */
+    s->reg[R_UART_CONF0] |= (1U << 27);
 
     /* Keep the cached clock configuration in sync with the reset registers. */
     s->use_apb = (s->reg[R_UART_CONF0] & (1U << 27)) != 0;
     s->clkdiv = (FIELD_EX32(s->reg[R_UART_CLKDIV], UART_CLKDIV, CLKDIV) << 4) |
                 FIELD_EX32(s->reg[R_UART_CLKDIV], UART_CLKDIV, CLKDIV_FRAG);
     s->baud_rate = 115200;
-    s->frame_time_ns = (NANOSECONDS_PER_SECOND / s->baud_rate) * 10;
+    s->frame_time_ns = uart_frame_time_ns(s->baud_rate);
     fifo8_reset(&s->tx_fifo);
     fifo8_reset(&s->rx_fifo);
     if (s->tx_watch_handle) {
@@ -370,20 +417,33 @@ static void esp32_uart_reset(DeviceState *dev)
     timer_del(&s->rx_timeout_timer);
     s->throttle_rx = false;
     s->rxfifo_tout = false;
+    s->tx_done = false;
     s->rx_tout_ena = false;
     s->tx_empty_threshold = 0;
     s->rx_full_threshold = 0;
     s->rx_tout_thres = 0;
     qemu_irq_lower(s->irq);
+    //printf("Qemu: uart reset ---------------------------\n"); fflush( stdout );
 }
 
 
 static void esp32_uart_realize(DeviceState *dev, Error **errp)
 {
-    //ESP32UARTState *s = ESP32_UART(dev);
+    ESP32UARTState *s = ESP32_UART(dev);
+
+    /* Registered only once the register region is mapped, so a clock change
+     * during early init cannot write CLKDIV with an unset address. */
+    simuApbFreqRegister(esp32_uart_apb_changed, s);
 
     //qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive,
     //                         uart_event, NULL, s, NULL, true);
+}
+
+static void esp32_uart_finalize(Object *obj)
+{
+    ESP32UARTState *s = ESP32_UART(obj);
+
+    simuApbFreqUnregister(esp32_uart_apb_changed, s);
 }
 
 
@@ -406,8 +466,7 @@ static void esp32_uart_init(Object *obj)
     fifo8_create(&s->tx_fifo, UART_FIFO_LENGTH);
     fifo8_create(&s->rx_fifo, UART_FIFO_LENGTH);
     timer_init_ns( &s->throttle_timer, QEMU_CLOCK_VIRTUAL, uart_throttle_timer_cb, s);
-    timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL,
-                  uart_rx_timeout_timer_cb, s);
+    timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL, uart_rx_timeout_timer_cb, s);
     timer_init_ns( &s->tx_timer, QEMU_CLOCK_VIRTUAL, uart_tx_timer_cb, s);
 }
 
@@ -426,8 +485,9 @@ static void esp32_uart_class_init(ObjectClass *klass, void *data)
     /* Populate the virtual attributes and methods here (if any) */
     class->uart_write = uart_write;
     class->uart_read = uart_read;
+    class->get_ref_clk = esp32_uart_get_ref_clk;
 
-    dc->legacy_reset = esp32_uart_reset;
+    device_class_set_legacy_reset(dc, esp32_uart_reset);
     dc->realize = esp32_uart_realize;
     device_class_set_props(dc, esp32_uart_properties);
 }
@@ -437,6 +497,7 @@ static const TypeInfo esp32_uart_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ESP32UARTState),
     .instance_init = esp32_uart_init,
+    .instance_finalize = esp32_uart_finalize,
     .class_init = esp32_uart_class_init,
     .class_size = sizeof(ESP32UARTClass)
 };

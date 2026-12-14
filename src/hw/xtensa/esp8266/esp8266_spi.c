@@ -168,7 +168,7 @@ static void esp8266_spi_log_cmd(Esp8266SpiState *s, uint64_t val, uint32_t statu
         return;
     }
 
-    qemu_log("esp8266: SPI cmd=%08" PRIx64 " addr=%08x offset=%06x len=%u "
+    qemu_log_mask(LOG_ESP_MMIO, "esp8266: SPI cmd=%08" PRIx64 " addr=%08x offset=%06x len=%u "
              "user=%08x user1=%08x user2=%08x status=%08x->%08x "
              "C0-CF=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,"
              "%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
@@ -198,8 +198,10 @@ static void esp8266_spi_cmd(Esp8266SpiState *s, uint64_t val)
     uint32_t status_before = s->reg[ESP8266_SPI_FLASH_STATUS];
 
     if (val & BIT(ESP8266_SPI_CMD_READ_SHIFT)) {
-        if (s->reg[ESP8266_SPI_FLASH_USER] & ESP8266_SPI_FLASH_USER_FLASH_MODE
-            && s->flash_image) {
+        /* The ROM issues READ without setting USER.FLASH_MODE during flash
+         * boot (USER=0x4), so the copy is not gated on that bit. It is only
+         * active when a flash image is loaded. */
+        if (s->flash_image) {
             uint32_t offset = s->reg[ESP8266_SPI_FLASH_ADDR] & 0xffffff;
             uint32_t length = (s->reg[ESP8266_SPI_FLASH_ADDR] >> 24) & 0xff;
             uint32_t copy_length = MIN((length + 3) & ~3u, ESP8266_SPI_FLASH_DATA_SIZE);

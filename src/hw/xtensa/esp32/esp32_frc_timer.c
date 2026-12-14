@@ -225,7 +225,7 @@ static void esp32_frc_timer_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    dc->legacy_reset = esp32_frc_timer_reset;
+    device_class_set_legacy_reset(dc, esp32_frc_timer_reset);
     dc->realize = esp32_frc_timer_realize;
     device_class_set_props(dc, esp32_frc_timer_properties);
 }
