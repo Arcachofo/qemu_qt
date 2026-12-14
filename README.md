@@ -78,12 +78,12 @@ into the plugins with SimulIDE's `scripts/stage-qemu.sh` and rebuild the
 `stm32`/`espressif` plugins (staging alone does not update already-built
 plugin binaries).
 
-> **Known limitation:** the qmake projects reference generated files under
-> `src/build/` (`config-host.h`, `qapi/`, `trace/`, per-target config
-> headers, …) that upstream QEMU's Meson configure produces. Those are build
-> artifacts and are git-ignored, so a fresh clone must already have a
-> `src/build/` tree available; making a clean clone build standalone is
-> work in progress.
+The qmake projects reference generated files under `src/build/`
+(`config-host.h`, `qapi/`, `trace/`, per-target config headers, …) that
+upstream QEMU's Meson configure produces. Those generated sources are
+checked into this repository as a pinned snapshot (Linux x86-64), so a fresh
+clone builds as-is — see [GENERATED-SOURCES.md](GENERATED-SOURCES.md) for
+what they are and when they must be regenerated. Do not hand-edit them.
 
 ## License
 
