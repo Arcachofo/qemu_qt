@@ -30,11 +30,6 @@ INCLUDEPATH += \
     $$PWD/../src/build/trace \
     $$PWD/../src/build/ui \
     $$PWD/../src/build/ui/shader \
-    /usr/include/slirp \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../src/linux-headers \
-    $$PWD/../src/build/linux-headers \
     $$PWD/../src/. \
     $$PWD/../src/include \
     $$PWD/../src/host/include/x86_64 \
@@ -46,48 +41,52 @@ SOURCES += \
 
 HEADERS = $$files($$PWD/../src/*.h, true)
 
+include(../qemu_host.pri)
+
 # link all static libs (meson uses --start-group, mirror that):
-QMAKE_LFLAGS += -fno-pie -no-pie -pthread
+unix: QMAKE_LFLAGS += -fno-pie -no-pie
+QMAKE_LFLAGS += -pthread
 LIBS += -Wl,--start-group
 # NOTE: every lib EXCEPT qemuutil is whole-archive: this mirrors meson,
 # which links the same objects directly, so all QOM type_init constructors
 # (e.g. vmstate-if) are present. qemuutil stays a regular archive so its
 # stub members are pulled on demand only (else: multiple definition).
 LIBS += -Wl,--whole-archive
-LIBS += -L$$OUT_PWD/../libs/authz -lauthz
-LIBS += -L$$OUT_PWD/../libs/block -lblock
-LIBS += -L$$OUT_PWD/../libs/blockdev -lblockdev
-LIBS += -L$$OUT_PWD/../libs/chardev -lchardev
-LIBS += -L$$OUT_PWD/../libs/common -lcommon
-LIBS += -L$$OUT_PWD/../libs/crypto -lcrypto
-LIBS += -L$$OUT_PWD/../libs/event-loop-base -levent-loop-base
-LIBS += -L$$OUT_PWD/../libs/gdb_system -lgdb_system
-LIBS += -L$$OUT_PWD/../libs/hwcore -lhwcore
-LIBS += -L$$OUT_PWD/../libs/io -lio
-LIBS += -L$$OUT_PWD/../libs/libfdt -lfdt
-LIBS += -L$$OUT_PWD/../libs/migration -lmigration
-LIBS += -L$$OUT_PWD/../libs/qemu-arm-softmmu -lqemu-arm-softmmu
-LIBS += -L$$OUT_PWD/../libs/qmp -lqmp
-LIBS += -L$$OUT_PWD/../libs/qom -lqom
-LIBS += -L$$OUT_PWD/../libs/tcg_system -ltcg_system
+LIBS += -L$$OUT_PWD/../libs/authz$$QEMU_LIB_SUFFIX -lauthz
+LIBS += -L$$OUT_PWD/../libs/block$$QEMU_LIB_SUFFIX -lblock
+LIBS += -L$$OUT_PWD/../libs/blockdev$$QEMU_LIB_SUFFIX -lblockdev
+LIBS += -L$$OUT_PWD/../libs/chardev$$QEMU_LIB_SUFFIX -lchardev
+LIBS += -L$$OUT_PWD/../libs/common$$QEMU_LIB_SUFFIX -lcommon
+LIBS += -L$$OUT_PWD/../libs/crypto$$QEMU_LIB_SUFFIX -lcrypto
+LIBS += -L$$OUT_PWD/../libs/event-loop-base$$QEMU_LIB_SUFFIX -levent-loop-base
+LIBS += -L$$OUT_PWD/../libs/gdb_system$$QEMU_LIB_SUFFIX -lgdb_system
+LIBS += -L$$OUT_PWD/../libs/hwcore$$QEMU_LIB_SUFFIX -lhwcore
+LIBS += -L$$OUT_PWD/../libs/io$$QEMU_LIB_SUFFIX -lio
+LIBS += -L$$OUT_PWD/../libs/libfdt$$QEMU_LIB_SUFFIX -lfdt
+LIBS += -L$$OUT_PWD/../libs/migration$$QEMU_LIB_SUFFIX -lmigration
+LIBS += -L$$OUT_PWD/../libs/qemu-arm-softmmu$$QEMU_LIB_SUFFIX -lqemu-arm-softmmu
+LIBS += -L$$OUT_PWD/../libs/qmp$$QEMU_LIB_SUFFIX -lqmp
+LIBS += -L$$OUT_PWD/../libs/qom$$QEMU_LIB_SUFFIX -lqom
+LIBS += -L$$OUT_PWD/../libs/tcg_system$$QEMU_LIB_SUFFIX -ltcg_system
 LIBS += -Wl,--no-whole-archive
-LIBS += -L$$OUT_PWD/../libs/qemuutil -lqemuutil
-PRE_TARGETDEPS += $$OUT_PWD/../libs/authz/libauthz.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/block/libblock.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/blockdev/libblockdev.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/chardev/libchardev.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/common/libcommon.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/crypto/libcrypto.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/event-loop-base/libevent-loop-base.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/gdb_system/libgdb_system.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/hwcore/libhwcore.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/io/libio.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/libfdt/libfdt.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/migration/libmigration.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/qemu-arm-softmmu/libqemu-arm-softmmu.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/qemuutil/libqemuutil.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/qmp/libqmp.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/qom/libqom.a
-PRE_TARGETDEPS += $$OUT_PWD/../libs/tcg_system/libtcg_system.a
+LIBS += -L$$OUT_PWD/../libs/qemuutil$$QEMU_LIB_SUFFIX -lqemuutil
+PRE_TARGETDEPS += $$OUT_PWD/../libs/authz$$QEMU_LIB_SUFFIX/libauthz.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/block$$QEMU_LIB_SUFFIX/libblock.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/blockdev$$QEMU_LIB_SUFFIX/libblockdev.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/chardev$$QEMU_LIB_SUFFIX/libchardev.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/common$$QEMU_LIB_SUFFIX/libcommon.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/crypto$$QEMU_LIB_SUFFIX/libcrypto.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/event-loop-base$$QEMU_LIB_SUFFIX/libevent-loop-base.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/gdb_system$$QEMU_LIB_SUFFIX/libgdb_system.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/hwcore$$QEMU_LIB_SUFFIX/libhwcore.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/io$$QEMU_LIB_SUFFIX/libio.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/libfdt$$QEMU_LIB_SUFFIX/libfdt.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/migration$$QEMU_LIB_SUFFIX/libmigration.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/qemu-arm-softmmu$$QEMU_LIB_SUFFIX/libqemu-arm-softmmu.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/qemuutil$$QEMU_LIB_SUFFIX/libqemuutil.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/qmp$$QEMU_LIB_SUFFIX/libqmp.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/qom$$QEMU_LIB_SUFFIX/libqom.a
+PRE_TARGETDEPS += $$OUT_PWD/../libs/tcg_system$$QEMU_LIB_SUFFIX/libtcg_system.a
 LIBS += -Wl,--end-group
-LIBS += -lz -lrt -lslirp -lglib-2.0 -lgmodule-2.0 -lpcre2-8 -lgcrypt -lutil -lm -pthread
+unix: LIBS += -lz -lrt -lslirp -lglib-2.0 -lgmodule-2.0 -lpcre2-8 -lgcrypt -lutil -lm -pthread
+win32: LIBS += $$QEMU_WIN_LIBS

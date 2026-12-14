@@ -23,10 +23,6 @@ INCLUDEPATH += \
     $$PWD/../../src/build/trace \
     $$PWD/../../src/build/ui \
     $$PWD/../../src/build/ui/shader \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
     $$PWD/../../src/host/include/x86_64 \
@@ -40,3 +36,5 @@ SOURCES += \
     $$PWD/../../src/authz/simple.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)

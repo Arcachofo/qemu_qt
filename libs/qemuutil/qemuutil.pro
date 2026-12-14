@@ -23,10 +23,6 @@ INCLUDEPATH += \
     $$PWD/../../src/build/trace \
     $$PWD/../../src/build/ui \
     $$PWD/../../src/build/ui/shader \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
     $$PWD/../../src/host/include/x86_64 \
@@ -459,3 +455,32 @@ SOURCES += \
     $$PWD/../../src/util/yank.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)
+
+win32 {
+    SOURCES -= \
+        $$PWD/../../src/util/aio-posix.c \
+        $$PWD/../../src/util/chardev_open.c \
+        $$PWD/../../src/util/compatfd.c \
+        $$PWD/../../src/util/coroutine-ucontext.c \
+        $$PWD/../../src/util/drm.c \
+        $$PWD/../../src/util/event_notifier-posix.c \
+        $$PWD/../../src/util/fdmon-epoll.c \
+        $$PWD/../../src/util/fdmon-poll.c \
+        $$PWD/../../src/util/filemonitor-inotify.c \
+        $$PWD/../../src/util/memfd.c \
+        $$PWD/../../src/util/mmap-alloc.c \
+        $$PWD/../../src/util/oslib-posix.c \
+        $$PWD/../../src/util/qemu-thread-posix.c \
+        $$PWD/../../src/util/userfaultfd.c \
+        $$PWD/../../src/util/vfio-helpers.c \
+        $$PWD/../../src/util/vhost-user-server.c
+    SOURCES += \
+        $$PWD/../../src/util/aio-win32.c \
+        $$PWD/../../src/util/coroutine-windows.c \
+        $$PWD/../../src/util/event_notifier-win32.c \
+        $$PWD/../../src/util/filemonitor-stub.c \
+        $$PWD/../../src/util/oslib-win32.c \
+        $$PWD/../../src/util/qemu-thread-win32.c
+}

@@ -59,16 +59,26 @@ link so all QOM `type_init` constructors are present).
 
 ## Building
 
-Requirements: Linux x86-64, a C compiler, `qmake`, and the libraries linked
-by the app projects — glib-2.0/gmodule, libslirp, libgcrypt, pcre2 and zlib
-(on Debian/Ubuntu e.g. `build-essential` plus the matching `-dev` packages).
-The `.pro` files contain hardcoded x86-64/Linux paths, so other hosts are
-currently unsupported.
+Requirements: a C compiler, `qmake`, and glib-2.0/gmodule, libslirp,
+libgcrypt, pcre2 and zlib.
+
+Linux x86-64 (Debian/Ubuntu: `build-essential` plus the matching `-dev`
+packages):
 
 ```bash
 mkdir -p build && cd build
 qmake ../qemu_simulide_qt.pro
 make -j$(nproc)
+```
+
+Windows x86-64 is a static MinGW cross-build. `src/build/` is the Linux
+generated-header snapshot and will not compile for Win32; `src/build_win/`
+is the Windows overlay. The SimulIDE MXE tree (`mxe-static`, gcc 5.5) has
+no libslirp or libgcrypt, so use an MXE that does (this machine: `mxe-last`):
+
+```bash
+./build_w.sh
+# or: MXE_ROOT=/path/to/mxe ./build_w.sh
 ```
 
 This produces `build/app-arm/qemu-system-arm`,
@@ -81,9 +91,9 @@ plugin binaries).
 The qmake projects reference generated files under `src/build/`
 (`config-host.h`, `qapi/`, `trace/`, per-target config headers, …) that
 upstream QEMU's Meson configure produces. Those generated sources are
-checked into this repository as a pinned snapshot (Linux x86-64), so a fresh
-clone builds as-is — see [GENERATED-SOURCES.md](GENERATED-SOURCES.md) for
-what they are and when they must be regenerated. Do not hand-edit them.
+checked into this repository as a pinned snapshot (Linux x86-64, plus the
+Win32 overlay in `src/build_win/`), so a fresh clone builds as-is. Do not
+hand-edit them.
 
 ## License
 

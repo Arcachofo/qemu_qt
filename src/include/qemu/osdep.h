@@ -162,6 +162,8 @@ QEMU_EXTERN_C int daemon(int, int);
 
 #ifdef _WIN32
 #include "sysemu/os-win32.h"
+/* glibc's sys/types.h provides this; MinGW does not. ESP models use it. */
+typedef unsigned int uint;
 #endif
 
 #ifdef CONFIG_POSIX

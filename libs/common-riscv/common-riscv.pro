@@ -19,11 +19,6 @@ QMAKE_CFLAGS += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
 INCLUDEPATH += \
     $$PWD/../../src/build/subprojects/dtc/libfdt \
     $$PWD/../../src/subprojects/dtc/libfdt \
-    /usr/include/slirp \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/build \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
@@ -442,3 +437,29 @@ SOURCES += \
     $$PWD/../../src/ui/vnc-stubs.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)
+
+win32 {
+    SOURCES -= $$PWD/../../src/backends/hostmem-file.c
+    SOURCES -= $$PWD/../../src/backends/hostmem-memfd.c
+    SOURCES -= $$PWD/../../src/backends/hostmem-shm.c
+    SOURCES -= $$PWD/../../src/backends/iommufd.c
+    SOURCES -= $$PWD/../../src/backends/rng-random.c
+    SOURCES -= $$PWD/../../src/fsdev/qemu-fsdev-dummy.c
+    SOURCES -= $$PWD/../../src/fsdev/qemu-fsdev-opts.c
+    SOURCES -= $$PWD/../../src/fsdev/qemu-fsdev-throttle.c
+    SOURCES -= $$PWD/../../src/hw/display/virtio-gpu-udmabuf.c
+    SOURCES += $$PWD/../../src/hw/display/virtio-gpu-udmabuf-stubs.c
+    SOURCES -= $$PWD/../../src/hw/misc/ivshmem.c
+    SOURCES -= $$PWD/../../src/hw/input/virtio-input-host.c
+    SOURCES -= $$PWD/../../src/hw/usb/dev-mtp.c
+    SOURCES -= $$PWD/../../src/hw/usb/u2f-passthru.c
+    SOURCES -= $$PWD/../../src/net/can/can_socketcan.c
+    SOURCES -= $$PWD/../../src/net/tap-linux.c
+    SOURCES -= $$PWD/../../src/net/tap.c
+    SOURCES -= $$PWD/../../src/system/async-teardown.c
+    SOURCES -= $$PWD/../../src/ui/input-linux.c
+    SOURCES -= $$PWD/../../src/ui/udmabuf.c
+    SOURCES += $$PWD/../../src/net/tap-win32.c
+}

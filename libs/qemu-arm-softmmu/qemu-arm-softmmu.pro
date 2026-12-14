@@ -31,11 +31,6 @@ INCLUDEPATH += \
     $$PWD/../../src/build/trace \
     $$PWD/../../src/build/ui \
     $$PWD/../../src/build/ui/shader \
-    /usr/include/slirp \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
     $$PWD/../../src/host/include/x86_64 \
@@ -197,3 +192,22 @@ SOURCES += \
     $$PWD/../../src/trace/control-target.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)
+
+win32 {
+    SOURCES -= $$PWD/../../src/hw/vfio/amd-xgbe.c
+    SOURCES -= $$PWD/../../src/hw/vfio/calxeda-xgmac.c
+    SOURCES -= $$PWD/../../src/hw/vfio/common.c
+    SOURCES -= $$PWD/../../src/hw/vfio/container-base.c
+    SOURCES -= $$PWD/../../src/hw/vfio/container.c
+    SOURCES -= $$PWD/../../src/hw/vfio/cpr.c
+    SOURCES -= $$PWD/../../src/hw/vfio/display.c
+    SOURCES -= $$PWD/../../src/hw/vfio/helpers.c
+    SOURCES -= $$PWD/../../src/hw/vfio/iommufd.c
+    SOURCES -= $$PWD/../../src/hw/vfio/migration.c
+    SOURCES -= $$PWD/../../src/hw/vfio/pci-quirks.c
+    SOURCES -= $$PWD/../../src/hw/vfio/pci.c
+    SOURCES -= $$PWD/../../src/hw/vfio/platform.c
+    SOURCES -= $$PWD/../../src/hw/virtio/virtio-input-host-pci.c
+}

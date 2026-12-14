@@ -23,10 +23,6 @@ INCLUDEPATH += \
     $$PWD/../../src/build/trace \
     $$PWD/../../src/build/ui \
     $$PWD/../../src/build/ui/shader \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
     $$PWD/../../src/host/include/x86_64 \
@@ -51,3 +47,14 @@ SOURCES += \
     $$PWD/../../src/chardev/char.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)
+
+win32 {
+    SOURCES -= $$PWD/../../src/chardev/char-fd.c
+    SOURCES -= $$PWD/../../src/chardev/char-parallel.c
+    SOURCES -= $$PWD/../../src/chardev/char-pty.c
+    SOURCES += $$PWD/../../src/chardev/char-console.c
+    SOURCES += $$PWD/../../src/chardev/char-win-stdio.c
+    SOURCES += $$PWD/../../src/chardev/char-win.c
+}

@@ -414,7 +414,8 @@ int simuMain( int argc, char** argv )
     else printf("Qemu: arena ok: %s\n", shMemKey );
     arena = mmap( 0, shMemSize, PROT_READ | PROT_WRITE, MAP_SHARED, shMemId, 0);
 #elif defined(_WIN32)
-    HANDLE hMapFile = OpenFileMapping( FILE_MAP_ALL_ACCESS,  FALSE, shMemKey );
+    /* A, not W: the key is a char* and SimulIDE's wide name is the same ASCII. */
+    HANDLE hMapFile = OpenFileMappingA( FILE_MAP_ALL_ACCESS, FALSE, shMemKey );
 
     if( hMapFile == NULL ) {
         //std::cerr << "Could not create file mapping object: " << GetLastError() << std::endl;

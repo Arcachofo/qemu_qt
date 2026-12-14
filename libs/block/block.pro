@@ -24,10 +24,6 @@ INCLUDEPATH += \
     $$PWD/../../src/build/ui \
     $$PWD/../../src/build/ui/shader \
     $$PWD/../../src/build/block \
-    /usr/include/glib-2.0 \
-    /usr/lib/x86_64-linux-gnu/glib-2.0/include \
-    $$PWD/../../src/linux-headers \
-    $$PWD/../../src/build/linux-headers \
     $$PWD/../../src/. \
     $$PWD/../../src/include \
     $$PWD/../../src/host/include/x86_64 \
@@ -91,3 +87,15 @@ SOURCES += \
     $$PWD/../../src/scsi/utils.c
 
 HEADERS = $$files($$PWD/../../src/*.h, true)
+
+include(../../qemu_host.pri)
+
+win32 {
+    SOURCES -= $$PWD/../../src/block/file-posix.c
+    SOURCES -= $$PWD/../../src/block/nvme.c
+    SOURCES -= $$PWD/../../src/scsi/pr-manager-helper.c
+    SOURCES -= $$PWD/../../src/scsi/pr-manager.c
+    SOURCES += $$PWD/../../src/scsi/pr-manager-stub.c
+    SOURCES += $$PWD/../../src/block/file-win32.c
+    SOURCES += $$PWD/../../src/block/win32-aio.c
+}

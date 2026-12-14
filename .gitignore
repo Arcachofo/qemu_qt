@@ -1,10 +1,16 @@
 # Build trees (top-level and per-library, e.g. libs/*/build/)
 build/
 build*/
-# ... except src/build/, which holds the pinned Meson-generated sources
-# the qmake build compiles (see GENERATED-SOURCES.md). Do not edit by hand.
+# ... except src/build/ and src/build_win/, which hold the pinned
+# Meson-generated sources the qmake build compiles (see GENERATED-SOURCES.md).
+# Do not edit by hand.
 !src/build/
 !src/build/**
+!src/build_win/
+!src/build_win/**
+
+# Local documentation directory
+/doc/
 
 # qmake/make/ninja intermediate and output directories
 obj/
