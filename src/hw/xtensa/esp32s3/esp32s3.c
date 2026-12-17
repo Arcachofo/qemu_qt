@@ -1208,7 +1208,7 @@ static void esp32s3_machine_init(MachineState *machine)
             ss->cpu[0].env.pc = XCHAL_RESET_VECTOR_PADDR;
         }
     } else {
-        char *rom_binary = qemu_find_file( QEMU_FILE_TYPE_BIOS, "esp32s3_rom.bin");
+        char *rom_binary = qemu_find_file( QEMU_FILE_TYPE_BIOS, "esp32s3_rev0_rom.bin");
         if (rom_binary == NULL) {
             error_report("Error: -bios argument not set, and ROM code binary not found (1)");
             exit(1);
@@ -1229,7 +1229,7 @@ static void esp32s3_machine_init(MachineState *machine)
 
         if (ESP32S3_CPU_COUNT > 1)
         {
-            rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rom.bin");
+            rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rev0_rom.bin");
             if (rom_binary == NULL) {
                 error_report("Error: -bios argument not set, and ROM code binary not found (2)");
                 exit(1);
