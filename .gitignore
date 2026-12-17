@@ -10,7 +10,7 @@ build*/
 !src/build_win/**
 
 # Local documentation directory
-/doc/
+/docs/
 
 # qmake/make/ninja intermediate and output directories
 obj/
