@@ -101,6 +101,7 @@ static uint64_t wallclock_ms( void )
 }
 
 static volatile int m_spinActive;
+static bool m_started = false; // Main loop started: from here running = 0 means simulation stopped
 
 void simuSpinBegin( void ) // Arm a new spin deadline (call before entering a wait loop).
 {
@@ -126,6 +127,9 @@ int simuSpinActive( void )
 // otherwise exits the process once the deadline is exceeded.
 void simuSpinWait( const char* where )
 {
+    if( m_started && !m_arena->running ) // Simulation stopped: nobody will answer
+        _exit( 0 );                      // Main loop can't finish: it waits for this thread
+
     if( m_debugMode ) return; // spin forever, kill manually if wedged
 
     if( wallclock_ms() >= m_spinDeadline_ms )
@@ -468,6 +472,7 @@ int simuMain( int argc, char** argv )
     timer_mod_ns( qtimer, period_ns );
 
     m_arena->running = 1;
+    m_started = true;
 
     printf("Qemu: starting main loop\n");fflush( stdout );
     int status = qemu_main_loop();
